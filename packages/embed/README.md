@@ -33,8 +33,8 @@ Standalone, CDN-ready embed package for Scarlett Player. Drop in a single `<scri
 <!-- Load one of the three builds above, not several: each sets window.ScarlettPlayer,
      and the Audio build replaces it. -->
 
-<!-- Optional addons, only after the Full or Video build and from the same
-     version directory (see Addons) -->
+<!-- Optional addons, after a build and from the same version directory (see
+     Addons for which builds each one works beside) -->
 <script src="https://assets.thestreamplatform.com/scarlett-player/latest/embed.addon.chapters.umd.cjs"></script>
 <script src="https://assets.thestreamplatform.com/scarlett-player/latest/embed.addon.clips.umd.cjs"></script>
 <script src="https://assets.thestreamplatform.com/scarlett-player/latest/embed.addon.analytics.umd.cjs"></script>
@@ -177,7 +177,14 @@ The simplest way to embed a player. Just add the script and use data attributes:
 | `data-artist` | string | Full, Audio, with the [media-session addon](#addons) for Video | Artist/creator name. On a video player it does not enable the addon on its own: `data-title` is required |
 | `data-album` | string | Full, Audio, with the [media-session addon](#addons) for Video | Album name. On a video player it does not enable the addon on its own: `data-title` is required |
 | `data-artwork` | string | Full, Audio, with the [media-session addon](#addons) for Video | Album art / cover image URL. On a video player it does not enable the addon on its own: `data-title` is required |
-| `data-playlist` | JSON | Full, Audio (or Video with the [playlist addon](#addons)) | Array of `{ src, videoId?, title?, artist?, poster?, artwork?, duration? }`. Each item that loads is its own analytics view, reported under its `videoId`, or under `data-analytics-video-id` when it has none. The first item's `videoId` applies from the first view unless `data-src` names a different source |
+| `data-playlist` | JSON | Full, Audio (or Video with the [playlist addon](#addons)) | Array of `{ src, videoId?, title?, artist?, poster?, artwork?, duration? }`. Each item that loads is its own analytics view, reported under its `videoId`, or under `data-analytics-video-id` when it has none. The first item's `videoId` applies from the first view unless `data-src` names a different source. With no `data-src`, or one equal to the first item's `src`, the playlist starts on that item, so Next goes to the second. An item's `artwork` (or else its `poster`) is the artwork shown when the playlist loads it |
+
+With media session installed, the configured title, artist, album and artwork
+(`data-artwork`, or else `data-poster`) are what the lock screen shows once the
+first source has loaded, including a progressive audio file whose filename would
+otherwise be used as the title. When the first playlist item is what plays, its
+`title`, `artist` and `artwork` (or `poster`) fill in whatever is not
+configured. A playlist change replaces all of it with the new track's metadata.
 
 #### Analytics Attributes (Full build, or any build with the analytics addon)
 
@@ -421,6 +428,12 @@ offer a link to the bare embed. Pass `embed-base-url` if you wish to offer an
 target to avoid leaking query parameters (such as signed media URLs) from
 the running iframe.
 
+When `share-url` is set, the page loads `embed.addon.share.js` itself, from the
+directory it loaded the embed from, before creating the player. There is nothing
+to add on your side. If that file cannot be loaded the player is still created:
+in 1.28 it uses the bundled share plugin, and without one there is no share
+button.
+
 The iframe page always creates a video player: it does not read a `type`
 parameter in this version. For an audio or compact audio embed use the data
 attributes or the programmatic API on your own page.
@@ -563,8 +576,8 @@ uses that embed's own UI, so its control appears in the embed's control bar.
 | Analytics | `embed.addon.analytics.js` / `embed.addon.analytics.umd.cjs` | Full, Video, Audio | Beacon sending, QoE metrics, structured errors, privacy controls | `data-analytics-beacon-url`, `create({ analytics })` |
 | Playlist | `embed.addon.playlist.js` / `embed.addon.playlist.umd.cjs` | Full, Video (Audio: built in, addon refused) | Queue management, shuffle, repeat modes, auto-advance | `data-playlist`, `create({ playlist })` |
 | Media Session | `embed.addon.media-session.js` / `embed.addon.media-session.umd.cjs` | Full, Video (Audio: built in, addon refused) | Lock-screen controls, media keys, album art, seek bar | audio `data-title`/`data-artist`/`data-album`/`data-artwork`, `create({ title?, artist?, album?, artwork? })` |
-| Watermark | `embed.addon.watermark.js` / `embed.addon.watermark.umd.cjs` | Full, Video | Anti-piracy text or image overlay with dynamic repositioning | `create({ watermark })` (no data attribute) |
-| Share | `embed.addon.share.js` / `embed.addon.share.umd.cjs` | Full, Video | OS share sheet on mobile, copy link, embed code, playback timestamps | `data-share-url`, `data-embed-base-url`, `iframe.html?share-url=` |
+| Watermark | `embed.addon.watermark.js` / `embed.addon.watermark.umd.cjs` | Full, Video, Audio | Anti-piracy text or image overlay with dynamic repositioning | `create({ watermark })` (no data attribute) |
+| Share | `embed.addon.share.js` / `embed.addon.share.umd.cjs` | Full, Video | OS share sheet on mobile, copy link, embed code, playback timestamps | `data-share-url`, `data-embed-base-url`, `iframe.html?share-url=` (the page loads the addon itself) |
 
 **Deprecated in 1.28, removed in 2.0.0.** The five new addons above replace plugins that are still bundled in the 1.28 builds. In the Full and Video builds, when a page uses a deprecated bundled plugin without loading its addon, the build logs a one-time deprecation warning (Audio's playlist and media session are not deprecated and log none). Load the addon beside the build to silence the warning and keep the feature when the build stops bundling it in 2.0.0.
 
@@ -586,7 +599,7 @@ uses that embed's own UI, so its control appears in the embed's control bar.
   data-share-url="https://example.com/watch/abc"></div>
 ```
 
-- **Builds.** Chapters and clips work beside the Full and Video builds, on video players. Analytics works beside all three builds. Playlist and media session work beside Full and Video; the Audio build already bundles both and refuses their addons ("already provided by this build"). Watermark works beside Full and Video. Share is video only (the `shareEnabled` gate: `type === 'video' && shareUrl && controls !== false`). Beside a build that never had the plugin, the attribute is ignored with a warning - exactly one per page, per addon. `data-share-url` on an audio player is silent, because the share gate requires a video player.
+- **Builds.** Chapters and clips work beside the Full and Video builds, on video players. Analytics works beside all three builds. Playlist and media session work beside Full and Video; the Audio build already bundles both and refuses their addons ("already provided by this build"). Watermark works beside all three builds. Share is video only (the `shareEnabled` gate: `type === 'video' && shareUrl && controls !== false`). Beside a build that never had the plugin, the attribute is ignored with a warning - exactly one per page, per addon. `data-share-url` on an audio player is silent, because the share gate requires a video player.
 - **Load order.** The embed first, then the addons. Plain, `defer` or `type="module"` `<script>` tags in that order all run before the embed auto-initialises players (it scans at `DOMContentLoaded`, after every deferred and module script), so nothing else is needed. An addon loaded before the embed logs an error and does nothing; an addon registered after players were created applies only to players created afterwards (`ScarlettPlayer.create()` or a later `initAll()`), and the embed warns about it. Pages using `type="module"` import the ESM files (`embed.js`, then `embed.addon.<name>.js`) in the same order.
 - **Analytics load order.** Analytics depends on a second file loading before the first player is created. If the addon loads after `create()` has already run for a player, that player never sends beacons. Load `embed.addon.analytics.umd.cjs` (or `.js` for module pages) before any player on the page is created, the same as every other addon, to keep coverage. The DOM-ready scan already covers plain, `defer` and module scripts in document order, so the usual `<script>` ordering is enough.
 - **Versions.** Pin both files to the same `v<version>/` directory, or load both from `latest/`; never mix. An addon refuses to register with an embed of a different version and logs both versions, because a cached `latest/` file beside a newer one is exactly how a mismatched pair happens.
@@ -597,10 +610,10 @@ uses that embed's own UI, so its control appears in the embed's control bar.
 | Trigger | Addon file | Builds | What happens without the addon |
 |---------|-----------|--------|-------------------------------|
 | `data-analytics-beacon-url`, `data-analytics-video-id`, `data-analytics-api-key`, `data-analytics-anonymous`, `data-analytics-respect-dnt`, `data-analytics-batch`, or `create({ analytics })` | `embed.addon.analytics` | Full, Video, Audio | No beacons. One warning: "data-analytics-beacon-url ignored: load embed.addon.analytics…" (the Full build bundles analytics, so it logs only a deprecation notice instead, and only when the bundled copy is used) |
-| `data-playlist`, or `create({ playlist })` | `embed.addon.playlist` | Full, Video (Audio: built in, addon refused) | No playlist navigation. When `data-src` is set the player plays that source, and the first playlist item is the fallback only when `data-src` is absent. One warning: "data-playlist ignored: only the first item plays; load embed.addon.playlist.js (or …umd.cjs) after the embed to enable playlist navigation." |
+| `data-playlist`, or `create({ playlist })` | `embed.addon.playlist` | Full, Video (Audio: built in, addon refused) | No playlist navigation. When `data-src` is set the player plays that source, and the first playlist item is the fallback only when `data-src` is absent. One warning: "data-playlist ignored: only the first item plays; load embed.addon.playlist.js (or …umd.cjs) after the embed to enable playlist navigation." When `data-src` names something other than the first item, the warning leaves out "only the first item plays;" |
 | audio `data-title`/`data-artist`/`data-album`/`data-artwork`, or `create({ title?, artist?, album?, artwork? })` | `embed.addon.media-session` | Full, Video (Audio: built in, addon refused) | No lock-screen or media-key metadata for audio players (one warning). Titled video players: no warning, but they lose lock-screen metadata in 2.0; load the addon to keep it |
-| `create({ watermark })` | `embed.addon.watermark` | Full, Video | No anti-piracy overlay. One `console.error` (missing watermark is a content-protection loss) |
-| `data-share-url`, `data-embed-base-url`, or `iframe.html?share-url=` | `embed.addon.share` | Full, Video | No share button. One warning: "data-share-url ignored: load embed.addon.share…". `iframe.html` loads the addon itself in 2.0; until then, add it beside the embed when `share-url` is set |
+| `create({ watermark })` | `embed.addon.watermark` | Full, Video, Audio | No anti-piracy overlay. One `console.error` (missing watermark is a content-protection loss) |
+| `data-share-url`, `data-embed-base-url`, or `iframe.html?share-url=` | `embed.addon.share` | Full, Video | No share button. One warning: "data-share-url ignored: load embed.addon.share…". `iframe.html` loads the addon itself when `share-url` is set, so iframe hosts need do nothing |
 
 ### Clips and your CSRF token
 

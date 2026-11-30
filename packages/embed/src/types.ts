@@ -125,8 +125,9 @@ export interface EmbedConfig {
   /**
    * Playlist items.
    *
-   * Without the playlist plugin only the first item plays: the player's source
-   * falls back to `playlist[0].src` and nothing advances. The full and audio
+   * Without the playlist plugin nothing advances. With no `src`, the player's
+   * source falls back to `playlist[0].src`, so only the first item plays; a
+   * different `src` plays instead and no item does. The full and audio
    * builds bundle the plugin (deprecated in 1.28 in the full build); every
    * other build loads `embed.addon.playlist` beside it.
    */

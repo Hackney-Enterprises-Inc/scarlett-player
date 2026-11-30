@@ -12,7 +12,7 @@
  * that has to guarantee is exactly one analytics plugin per player.
  */
 
-import { describe, it, expect, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createEmbedPlayer, createScarlettPlayerAPI } from '../src/create-embed';
 import { PKG_VERSION } from '../src/version';
 
@@ -22,6 +22,8 @@ import { PKG_VERSION } from '../src/version';
 // vitest resolves them at run time.
 const analyticsSource = '../../plugins/analytics/src/index';
 const playlistSource = '../../plugins/playlist/src/index';
+const nativeSource = '../../plugins/native/src/index';
+const mediaSessionSource = '../../plugins/media-session/src/index';
 
 type Beacon = Record<string, unknown>;
 
@@ -181,5 +183,156 @@ describe('embed playlist analytics', () => {
     expect(messages.filter((message) => message.includes('data-analytics-beacon-url'))).toHaveLength(1);
     expect(messages.some((message) => message.includes('embed.addon.analytics'))).toBe(true);
     warn.mockRestore();
+  });
+});
+
+/**
+ * Lock-screen metadata on a progressive audio source, on the real native,
+ * playlist and media session plugins: the native provider writes a filename
+ * title into state during the first load, and media session copies it.
+ */
+describe('embed lock-screen metadata', () => {
+  let destroy: (() => Promise<void>) | undefined;
+
+  beforeEach(() => {
+    Object.defineProperty(navigator, 'mediaSession', {
+      configurable: true,
+      value: {
+        metadata: null,
+        playbackState: 'none',
+        setActionHandler: () => {},
+        setPositionState: () => {},
+      },
+    });
+    vi.stubGlobal(
+      'MediaMetadata',
+      class {
+        constructor(init: Record<string, unknown>) {
+          Object.assign(this, init);
+        }
+      }
+    );
+    // jsdom loads no media: answer canPlayType, and report metadata on load().
+    vi.spyOn(HTMLMediaElement.prototype, 'canPlayType').mockReturnValue('probably');
+    vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(function (this: HTMLMediaElement) {
+      setTimeout(() => this.dispatchEvent(new Event('loadedmetadata')), 0);
+    });
+  });
+
+  afterEach(async () => {
+    await destroy?.();
+    destroy = undefined;
+    delete (navigator as unknown as Record<string, unknown>).mediaSession;
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  async function audioEmbed(config: Record<string, unknown>) {
+    const { createNativePlugin } = await import(/* @vite-ignore */ nativeSource);
+    const { createPlaylistPlugin } = await import(/* @vite-ignore */ playlistSource);
+    const { createMediaSessionPlugin } = await import(/* @vite-ignore */ mediaSessionSource);
+
+    const player = await createEmbedPlayer(
+      document.createElement('div'),
+      { type: 'audio', controls: false, ...config } as any,
+      {
+        // Claims nothing, so selectProvider() falls through to native.
+        hls: () => ({ ...stubProvider(), canPlay: () => false }),
+        native: createNativePlugin,
+        playlist: (c: any) => createPlaylistPlugin({ ...c, preloadNext: false }),
+        mediaSession: createMediaSessionPlugin,
+      },
+      ['audio']
+    );
+    expect(player).not.toBeNull();
+    destroy = () => player!.destroy();
+    return player!;
+  }
+
+  const lockScreen = (): any => (navigator as any).mediaSession.metadata;
+
+  it('shows the configured metadata, not the filename, after a progressive mp3 loads', async () => {
+    await audioEmbed({
+      src: 'https://example.com/episode_01.mp3',
+      title: 'The Pilot',
+      artist: 'The Hosts',
+      album: 'Season One',
+      artwork: 'https://example.com/art.jpg',
+    });
+
+    expect(lockScreen()).toMatchObject({
+      title: 'The Pilot',
+      artist: 'The Hosts',
+      album: 'Season One',
+      artwork: [{ src: 'https://example.com/art.jpg', sizes: '512x512', type: 'image/png' }],
+    });
+  });
+
+  it('keeps the filename title when only the artist is configured', async () => {
+    await audioEmbed({ src: 'https://example.com/episode_01.mp3', artist: 'The Hosts' });
+
+    expect(lockScreen()).toMatchObject({ title: 'episode 01', artist: 'The Hosts' });
+  });
+
+  it('shows the first playlist item, then lets a playlist change override it', async () => {
+    const player = await audioEmbed({
+      playlist: [
+        { src: 'https://example.com/a_1.mp3', title: 'One', artist: 'A', artwork: 'one.jpg' },
+        { src: 'https://example.com/b_2.mp3', title: 'Two', artist: 'B', artwork: 'two.jpg' },
+      ],
+    });
+
+    expect(lockScreen()).toMatchObject({ title: 'One', artist: 'A' });
+    expect(lockScreen().artwork[0].src).toBe('one.jpg');
+
+    await (player.getPlugin('playlist') as any).next();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(lockScreen()).toMatchObject({ title: 'Two', artist: 'B' });
+    expect(lockScreen().artwork[0].src).toBe('two.jpg');
+  });
+
+  it('does not use the first playlist item when src is a different source', async () => {
+    await audioEmbed({
+      src: 'https://example.com/standalone.mp3',
+      playlist: [{ src: 'https://example.com/a_1.mp3', title: 'One', artist: 'A' }],
+    });
+
+    expect(lockScreen()).toMatchObject({ title: 'standalone', artist: '' });
+  });
+
+  it('does not overwrite a track the viewer moved to while the first source was loading', async () => {
+    vi.mocked(HTMLMediaElement.prototype.load).mockImplementation(function (this: HTMLMediaElement) {
+      setTimeout(() => this.dispatchEvent(new Event('loadedmetadata')), 20);
+    });
+    let playlist: any;
+    const { createPlaylistPlugin } = await import(/* @vite-ignore */ playlistSource);
+    const { createNativePlugin } = await import(/* @vite-ignore */ nativeSource);
+    const { createMediaSessionPlugin } = await import(/* @vite-ignore */ mediaSessionSource);
+    setTimeout(() => playlist.next(), 5);
+
+    const player = await createEmbedPlayer(
+      document.createElement('div'),
+      {
+        type: 'audio',
+        controls: false,
+        title: 'Configured',
+        playlist: [
+          { src: 'https://example.com/a_1.mp3', title: 'One' },
+          { src: 'https://example.com/b_2.mp3', title: 'Two' },
+        ],
+      } as any,
+      {
+        hls: () => ({ ...stubProvider(), canPlay: () => false }),
+        native: createNativePlugin,
+        playlist: (c: any) => (playlist = createPlaylistPlugin({ ...c, preloadNext: false })),
+        mediaSession: createMediaSessionPlugin,
+      },
+      ['audio']
+    );
+    destroy = () => player!.destroy();
+
+    expect(lockScreen()).toMatchObject({ title: 'Two' });
   });
 });

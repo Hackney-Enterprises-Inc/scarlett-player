@@ -121,9 +121,27 @@
       // it is the deployed one: './dist/embed.js' has been the only path here
       // since the initial release (2b8fd69, 2025-12-14), and it 404s on the
       // CDN, so this page has never worked there.
+      let base = './';
       import('./embed.js')
-        .catch(() => import('./dist/embed.js'))
-        .then((module) => {
+        .catch(() => {
+          base = './dist/';
+          return import('./dist/embed.js');
+        })
+        .then(async (module) => {
+          // The share button comes from the share addon, which ships beside the
+          // bundle in both layouts and has to register before create(). A host
+          // cannot add a script to this page, so it is loaded here. Failing is
+          // not fatal: a build that still bundles share uses that copy, and
+          // otherwise the player has no share button.
+          if (config.shareUrl) {
+            try {
+              await import(`${base}embed.addon.share.js`);
+            } catch (error) {
+              console.warn('Could not load embed.addon.share.js:', error);
+            }
+          }
+
+
           // The API object is the bundle's DEFAULT export: the ES build ends
           // in `export { applyContainerStyles, aspectRatioToPercent,
           // ScarlettPlayerAPI as default, parseDataAttributes }`, so

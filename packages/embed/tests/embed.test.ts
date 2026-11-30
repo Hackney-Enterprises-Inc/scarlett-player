@@ -751,6 +751,53 @@ describe('createEmbedPlayer', () => {
     expect(tracks[0]).toMatchObject({ id: 'item-0', videoId: 'vid-1' });
     expect(tracks[1]).not.toHaveProperty('videoId');
   });
+
+  it('passes playlist artwork to its track as artwork, falling back to the item poster', async () => {
+    await createEmbedPlayer(
+      container,
+      {
+        playlist: [
+          { src: 'one.m3u8', artwork: 'one-art.jpg', poster: 'one-poster.jpg' },
+          { src: 'two.m3u8', poster: 'two-poster.jpg' },
+          { src: 'three.m3u8' },
+        ],
+      },
+      fullPluginCreators,
+      fullAvailableTypes
+    );
+
+    const { tracks } = (fullPluginCreators.playlist as any).mock.calls.at(-1)[0];
+    expect(tracks[0].artwork).toBe('one-art.jpg');
+    expect(tracks[1].artwork).toBe('two-poster.jpg');
+    expect(tracks[2].artwork).toBeUndefined();
+  });
+
+  const twoItems = [{ src: 'one.m3u8' }, { src: 'two.m3u8' }];
+
+  it.each([
+    ['there is no src', {}],
+    ['src is the first item', { src: 'one.m3u8' }],
+  ])('starts the playlist at index 0 when %s', async (_name, extra) => {
+    await createEmbedPlayer(
+      container,
+      { ...extra, playlist: twoItems },
+      fullPluginCreators,
+      fullAvailableTypes
+    );
+
+    expect(uiConfigOf(fullPluginCreators.playlist).initialIndex).toBe(0);
+  });
+
+  it('leaves the playlist start index unset when src is not the first item', async () => {
+    await createEmbedPlayer(
+      container,
+      { src: 'two.m3u8', playlist: twoItems },
+      fullPluginCreators,
+      fullAvailableTypes
+    );
+
+    expect(uiConfigOf(fullPluginCreators.playlist)).not.toHaveProperty('initialIndex');
+  });
 });
 
 describe('initElement', () => {
@@ -1605,8 +1652,43 @@ describe('addons: use() and addonRuntime', () => {
     );
 
     expect((player as unknown as { config: { src: string } }).config.src).toBe('standalone.m3u8');
+    expect(console.warn).not.toHaveBeenCalledWith(expect.stringContaining('only the first item plays'));
+    expect(console.warn).toHaveBeenCalledWith(
+      '[ScarlettPlayer] data-playlist ignored: load embed.addon.playlist.js ' +
+      '(or embed.addon.playlist.umd.cjs) after the embed to enable playlist navigation.'
+    );
+  });
+
+  it.each([
+    ['there is no src', {}],
+    ['src is the first item', { src: 'one.m3u8' }],
+  ])('says only the first item plays without the playlist addon when %s', async (_name, extra) => {
+    await createEmbedPlayer(
+      container,
+      { ...extra, playlist: [{ src: 'one.m3u8' }, { src: 'two.m3u8' }] },
+      freshVideoCreators(),
+      videoOnlyTypes
+    );
+
     expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('only the first item plays'));
     expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('embed.addon.playlist.js'));
+  });
+
+  // The watermark plugin has no UI import and every audio container is
+  // positioned, so the audio build can load the addon like any other build.
+  it('points an audio build at the watermark addon, and installs it once registered', async () => {
+    const audioTypes: PlayerType[] = ['audio', 'audio-mini'];
+    const creators = freshAudioEntryCreators();
+    const api = createScarlettPlayerAPI(creators, audioTypes, '1.0.0-audio');
+    const config = { container, type: 'audio' as const, src: 'a.mp3', watermark: { text: 'DRAFT' } };
+
+    await api.create(config);
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('embed.addon.watermark.js'));
+
+    api.use('watermark', vi.fn(() => mockWatermarkPlugin));
+    const player = await api.create(config);
+    expect(pluginsOf(player)).toContain(mockWatermarkPlugin);
+    expect(container.style.position).toBe('relative');
   });
 
   // DC3: no media session warning for a titled video player, because

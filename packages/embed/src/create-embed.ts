@@ -6,7 +6,13 @@
  */
 
 import { ScarlettPlayer, createPlayer, injectSharedStyles, type Plugin } from '@scarlett-player/core';
-import type { EmbedConfig, EmbedPlayerOptions, PlayerType, ScarlettPlayerGlobal } from './types';
+import type {
+  EmbedConfig,
+  EmbedPlayerOptions,
+  PlayerType,
+  PlaylistItem,
+  ScarlettPlayerGlobal,
+} from './types';
 import { parseDataAttributes, applyContainerStyles } from './parser';
 import { buildControlLayout } from './control-layout';
 import {
@@ -319,6 +325,37 @@ function csrfMetaHeaders(): Record<string, string> {
 }
 
 /**
+ * Give the media session plugin the metadata the embed was configured with.
+ *
+ * Only fields that have a value are passed: `setMetadata` merges, so an
+ * `undefined` would erase what the plugin read from player state, such as a
+ * filename title on an embed that configured no title. A later playlist change
+ * replaces all of it.
+ *
+ * @param plugin - The media session plugin installed on the player
+ * @param config - The embed config
+ * @param playingItem - The first playlist item, when it is what plays at start
+ */
+function applyLockScreenMetadata(
+  plugin: Plugin,
+  config: Partial<EmbedConfig>,
+  playingItem: PlaylistItem | undefined
+): void {
+  const artwork =
+    config.artwork || config.poster || playingItem?.artwork || playingItem?.poster;
+  const fields = {
+    title: config.title || playingItem?.title,
+    artist: config.artist || playingItem?.artist,
+    album: config.album,
+    artwork: artwork ? [{ src: artwork, sizes: '512x512' }] : undefined,
+  };
+  const metadata = Object.fromEntries(Object.entries(fields).filter(([, value]) => value));
+  if (Object.keys(metadata).length === 0) return;
+
+  (plugin as { setMetadata?(value: Record<string, unknown>): void }).setMetadata?.(metadata);
+}
+
+/**
  * Create an embed player with the given plugins
  */
 export async function createEmbedPlayer(
@@ -380,9 +417,22 @@ export async function createEmbedPlayer(
       plugins.push(pluginCreators.native());
     }
 
+    // The first playlist item is what plays at start unless `src` names
+    // something else. The player loads it as its own source, not through the
+    // playlist, so no playlist:change ever announces it.
+    const firstItem = config.playlist?.[0];
+    const playingItem =
+      firstItem !== undefined && (!config.src || config.src === firstItem.src)
+        ? firstItem
+        : undefined;
+    // Held to ask, after createPlayer(), whether the viewer has since moved on.
+    let playlistPlugin: Plugin | undefined;
+
     // Add playlist plugin if available and playlist provided
     if (pluginCreators.playlist && config.playlist?.length) {
-      plugins.push(pluginCreators.playlist({
+      playlistPlugin = pluginCreators.playlist({
+        // Without it next() would "advance" to the item already playing
+        ...(playingItem && { initialIndex: 0 }),
         tracks: config.playlist.map((item, index) => ({
           id: `item-${index}`,
           src: item.src,
@@ -390,28 +440,29 @@ export async function createEmbedPlayer(
           ...(typeof item.videoId === 'string' && item.videoId !== '' ? { videoId: item.videoId } : {}),
           title: item.title,
           artist: item.artist,
-          poster: item.poster || item.artwork,
+          artwork: item.artwork || item.poster,
           duration: item.duration,
         })),
-      }));
+      });
+      plugins.push(playlistPlugin);
       noticeDeprecatedBundled(pluginCreators, 'playlist');
     } else if (config.playlist?.length) {
       // The player still plays: `src` below falls back to playlist[0].src, so
-      // what is lost is navigation and advance, not playback (F6).
+      // what is lost is navigation and advance, not playback (F6). With a
+      // different `src`, no playlist item plays at all.
       warnAddonUnavailable(pluginCreators, 'data-playlist', 'playlist', availableTypes, type, {
-        consequence: 'only the first item plays;',
+        ...(playingItem && { consequence: 'only the first item plays;' }),
         enables: 'playlist navigation',
       });
     }
 
     // Add media session plugin if available (for audio types or if metadata provided)
+    let mediaSessionPlugin: Plugin | undefined;
     if (pluginCreators.mediaSession && (type !== 'video' || config.title)) {
-      plugins.push(pluginCreators.mediaSession({
-        title: config.title || config.playlist?.[0]?.title,
-        artist: config.artist || config.playlist?.[0]?.artist,
-        album: config.album,
-        artwork: config.artwork || config.poster || config.playlist?.[0]?.artwork,
-      }));
+      // The plugin's config takes no metadata; applyLockScreenMetadata() sets
+      // it once the player exists.
+      mediaSessionPlugin = pluginCreators.mediaSession({});
+      plugins.push(mediaSessionPlugin);
       // Audio players only: a titled video player gets no notice either way,
       // because `data-title` is on every Laravel embed and also feeds share,
       // so warning there would be noise on pages that never asked for media
@@ -533,20 +584,16 @@ export async function createEmbedPlayer(
         ...(config.analytics.playerInitTime !== undefined && { playerInitTime: config.analytics.playerInitTime }),
       });
 
-      // The first playlist item is loaded as the player's src below, not
-      // through the playlist, so no playlist:change ever carries its videoId.
-      // Name it before init; the configured videoId stays the fallback for
-      // later items without one.
-      const first = config.playlist?.[0];
-      const firstIsInitialSource = first !== undefined && (!config.src || config.src === first.src);
+      // No playlist:change ever carries the playing item's videoId. Name it
+      // before init; the configured videoId stays the fallback for later items
+      // without one.
       if (
-        firstIsInitialSource &&
-        typeof first.videoId === 'string' &&
-        first.videoId !== '' &&
+        typeof playingItem?.videoId === 'string' &&
+        playingItem.videoId !== '' &&
         typeof (analytics as { setVideo?: unknown }).setVideo === 'function'
       ) {
         (analytics as unknown as { setVideo(video: { videoId: string; videoTitle?: string }): void })
-          .setVideo({ videoId: first.videoId, videoTitle: first.title });
+          .setVideo({ videoId: playingItem.videoId, videoTitle: playingItem.title });
       }
 
       plugins.push(analytics);
@@ -623,6 +670,15 @@ export async function createEmbedPlayer(
     } catch (error) {
       adjustLivePlayers(pluginCreators, -1);
       throw error;
+    }
+
+    // After createPlayer(), which has awaited the first load: the native
+    // provider writes a filename title during it, which media session copies.
+    // A viewer who changed tracks meanwhile already has that track's metadata.
+    const trackIndex = (playlistPlugin as { getState?(): { currentIndex: number } } | undefined)
+      ?.getState?.().currentIndex;
+    if (mediaSessionPlugin && (trackIndex === undefined || trackIndex === (playingItem ? 0 : -1))) {
+      applyLockScreenMetadata(mediaSessionPlugin, config, playingItem);
     }
 
     // Apply post-initialization settings
