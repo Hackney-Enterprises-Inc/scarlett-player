@@ -772,6 +772,102 @@ describe('createEmbedPlayer', () => {
     expect(tracks[2].artwork).toBeUndefined();
   });
 
+  describe('initial poster', () => {
+    const art = { src: 'one.m3u8', artwork: 'one-art.jpg', poster: 'one-poster.jpg' };
+
+    const initialPoster = (): unknown => vi.mocked(createPlayer).mock.calls.at(-1)?.[0].poster;
+
+    it.each([
+      ['there is no src', {}],
+      ['src is the first item', { src: 'one.m3u8' }],
+    ])('prefers the first item artwork over its poster when %s', async (_name, extra) => {
+      await createEmbedPlayer(
+        container,
+        { ...extra, playlist: [art] },
+        fullPluginCreators,
+        fullAvailableTypes
+      );
+
+      expect(initialPoster()).toBe('one-art.jpg');
+      // The same image the track carries when it is selected again later.
+      const { tracks } = (fullPluginCreators.playlist as any).mock.calls.at(-1)[0];
+      expect(tracks[0].artwork).toBe(initialPoster());
+    });
+
+    it.each([
+      ['artwork only', { artwork: 'one-art.jpg' }, 'one-art.jpg'],
+      ['poster only', { poster: 'one-poster.jpg' }, 'one-poster.jpg'],
+      ['neither', {}, undefined],
+    ])('uses a first item with %s', async (_name, images, expected) => {
+      await createEmbedPlayer(
+        container,
+        { playlist: [{ src: 'one.m3u8', ...images }] },
+        fullPluginCreators,
+        fullAvailableTypes
+      );
+
+      expect(initialPoster()).toBe(expected);
+    });
+
+    it.each([
+      ['poster over artwork', { poster: 'p.jpg', artwork: 'a.jpg' }, 'p.jpg'],
+      ['poster alone', { poster: 'p.jpg' }, 'p.jpg'],
+      ['artwork alone', { artwork: 'a.jpg' }, 'a.jpg'],
+    ])('keeps a configured %s', async (_name, configured, expected) => {
+      for (const src of ['one.m3u8', 'other.m3u8']) {
+        await createEmbedPlayer(
+          container,
+          { ...configured, src, playlist: [art] },
+          fullPluginCreators,
+          fullAvailableTypes
+        );
+
+        expect(initialPoster(), src).toBe(expected);
+      }
+    });
+
+    it.each([
+      ['video with the playlist plugin', 'video', fullPluginCreators, fullAvailableTypes],
+      ['video without it', 'video', videoOnlyPluginCreators, videoOnlyTypes],
+      ['audio', 'audio', fullPluginCreators, fullAvailableTypes],
+      ['audio-mini', 'audio-mini', fullPluginCreators, fullAvailableTypes],
+    ] as const)(
+      'never puts the first item art on a different src: %s',
+      async (_name, type, creators, types) => {
+        await createEmbedPlayer(
+          container,
+          { type, src: 'other.m3u8', playlist: [art] },
+          creators,
+          [...types]
+        );
+
+        expect(initialPoster()).toBeUndefined();
+      }
+    );
+
+    it('applies the same rule to data attributes', async () => {
+      container.setAttribute('data-playlist', JSON.stringify([art]));
+      container.setAttribute('data-src', 'other.m3u8');
+      await initElement(container, fullPluginCreators, fullAvailableTypes);
+      expect(initialPoster()).toBeUndefined();
+
+      container.removeAttribute('data-scarlett-initialized');
+      container.removeAttribute('data-src');
+      await initElement(container, fullPluginCreators, fullAvailableTypes);
+      expect(initialPoster()).toBe('one-art.jpg');
+    });
+
+    it('applies the same rule to a programmatic create()', async () => {
+      const api = createScarlettPlayerAPI({ ...fullPluginCreators }, fullAvailableTypes, '1.0.0');
+
+      await api.create({ container, src: 'other.m3u8', playlist: [art] });
+      expect(initialPoster()).toBeUndefined();
+
+      await api.create({ container, playlist: [art] });
+      expect(initialPoster()).toBe('one-art.jpg');
+    });
+  });
+
   const twoItems = [{ src: 'one.m3u8' }, { src: 'two.m3u8' }];
 
   it.each([

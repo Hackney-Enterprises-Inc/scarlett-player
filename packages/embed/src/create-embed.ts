@@ -663,7 +663,9 @@ export async function createEmbedPlayer(
         src: config.src || config.playlist?.[0]?.src || '',
         autoplay: config.autoplay || false,
         muted: config.muted || false,
-        poster: config.poster || config.artwork || config.playlist?.[0]?.poster,
+        // Item art only for the item that is playing, in the order its track
+        // carries it, so selecting it again later shows the same image.
+        poster: config.poster || config.artwork || playingItem?.artwork || playingItem?.poster,
         loop: config.loop || false,
         plugins,
       });

@@ -66,6 +66,33 @@ const CREATOR_MODULES: Record<EntryStem, [string, string]> = {
   share: ['@scarlett-player/share', 'createSharePlugin'],
 };
 
+/** The builds an addon that needs the video UI works beside. */
+const VIDEO_BUILDS =
+  'embed.umd.cjs or embed.video.umd.cjs (ES modules: embed.js or embed.video.js)';
+
+/** The builds an addon that works beside every build can follow. */
+const ALL_BUILDS =
+  'embed.umd.cjs, embed.video.umd.cjs or embed.audio.umd.cjs ' +
+  '(ES modules: embed.js, embed.video.js or embed.audio.js)';
+
+/**
+ * What the load-order error tells the host to load, per stem. Playlist and
+ * media session never need loading beside the audio build, which bundles both
+ * and refuses their addons.
+ */
+const LOAD_FIRST: Record<EntryStem, string> = {
+  chapters: VIDEO_BUILDS,
+  clips: VIDEO_BUILDS,
+  analytics: ALL_BUILDS,
+  playlist: VIDEO_BUILDS,
+  'media-session': VIDEO_BUILDS,
+  watermark: ALL_BUILDS,
+  share: VIDEO_BUILDS,
+};
+
+/** The stems the audio build already includes. */
+const AUDIO_INCLUDES: ReadonlySet<EntryStem> = new Set(['playlist', 'media-session']);
+
 type Host = { version?: string; use?: ReturnType<typeof vi.fn>; addonRuntime?: AddonRuntime };
 
 const setHost = (host: Host | undefined): void => {
@@ -116,8 +143,12 @@ describe('addon entries', () => {
     async (stem) => {
       setHost(undefined);
       await loadEntry(stem);
+      const audioNote = AUDIO_INCLUDES.has(stem)
+        ? ' The audio build already includes this feature.'
+        : '';
       expect(console.error).toHaveBeenCalledWith(
-        `[ScarlettPlayer] embed.addon.${stem} loaded before the embed; load embed.js first`
+        `[ScarlettPlayer] embed.addon.${stem} loaded before the embed. ` +
+          `Load ${LOAD_FIRST[stem]} from the same version, before this addon.${audioNote}`
       );
     }
   );
@@ -206,6 +237,20 @@ describe('addon shims', () => {
     expect(() => core.injectSharedStyles('id', '')).toThrow(/addon runtime not found/);
     expect(() => ui.registerControl('x', () => null)).toThrow(/addon runtime not found/);
     expect(() => ui.unregisterControl('x')).toThrow(/addon runtime not found/);
+  });
+
+  it('name every build an addon can follow, in both formats, in that error', async () => {
+    // The shims do not know which addon called them, so the one message has to
+    // be right for all seven.
+    setHost(undefined);
+    const core = await import('../src/addons/core-shim');
+
+    expect(() => core.injectSharedStyles('id', '')).toThrow(
+      '[ScarlettPlayer] addon runtime not found: an embed addon ran without ' +
+        'window.ScarlettPlayer.addonRuntime. Before the addon, load an embed build that ' +
+        'supports it, from the same version: embed or embed.video (analytics and watermark ' +
+        'also work with embed.audio), as .umd.cjs for classic script tags or .js for ES modules.'
+    );
   });
 
   it('delegate to the runtime at call time', async () => {

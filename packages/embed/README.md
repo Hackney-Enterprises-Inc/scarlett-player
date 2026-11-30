@@ -177,7 +177,7 @@ The simplest way to embed a player. Just add the script and use data attributes:
 | `data-artist` | string | Full, Audio, with the [media-session addon](#addons) for Video | Artist/creator name. On a video player it does not enable the addon on its own: `data-title` is required |
 | `data-album` | string | Full, Audio, with the [media-session addon](#addons) for Video | Album name. On a video player it does not enable the addon on its own: `data-title` is required |
 | `data-artwork` | string | Full, Audio, with the [media-session addon](#addons) for Video | Album art / cover image URL. On a video player it does not enable the addon on its own: `data-title` is required |
-| `data-playlist` | JSON | Full, Audio (or Video with the [playlist addon](#addons)) | Array of `{ src, videoId?, title?, artist?, poster?, artwork?, duration? }`. Each item that loads is its own analytics view, reported under its `videoId`, or under `data-analytics-video-id` when it has none. The first item's `videoId` applies from the first view unless `data-src` names a different source. With no `data-src`, or one equal to the first item's `src`, the playlist starts on that item, so Next goes to the second. An item's `artwork` (or else its `poster`) is the artwork shown when the playlist loads it |
+| `data-playlist` | JSON | Full, Audio (or Video with the [playlist addon](#addons)) | Array of `{ src, videoId?, title?, artist?, poster?, artwork?, duration? }`. Each item that loads is its own analytics view, reported under its `videoId`, or under `data-analytics-video-id` when it has none. The first item's `videoId` applies from the first view unless `data-src` names a different source. With no `data-src`, or one equal to the first item's `src`, the playlist starts on that item, so Next goes to the second. An item's `artwork` (or else its `poster`) is the artwork shown when the playlist loads it. The first item's is also the initial poster when that item is what plays and neither `data-poster` nor `data-artwork` is set (`data-poster` wins over `data-artwork`). A `data-src` naming a different source never takes it |
 
 With media session installed, the configured title, artist, album and artwork
 (`data-artwork`, or else `data-poster`) are what the lock screen shows once the
@@ -567,7 +567,9 @@ Audio. Media session on a titled video player in Full logs no notice. In 2.0.0
 the Full and Video builds stop carrying the deprecated plugins, so a page that
 loads the matching addon beside its build keeps the feature. An addon registers its
 plugin with the embed already on the page through `ScarlettPlayer.use()`, and
-uses that embed's own UI, so its control appears in the embed's control bar.
+uses that embed's own UI. The embed places the chapters, clips and share
+controls in its video control bar when they are enabled. It does not place the
+playlist's controls, see [Playlist controls](#playlist-controls).
 
 | Addon | Files | Builds | Adds | Enables |
 |-------|-------|--------|------|---------|
@@ -601,9 +603,39 @@ uses that embed's own UI, so its control appears in the embed's control bar.
 
 - **Builds.** Chapters and clips work beside the Full and Video builds, on video players. Analytics works beside all three builds. Playlist and media session work beside Full and Video; the Audio build already bundles both and refuses their addons ("already provided by this build"). Watermark works beside all three builds. Share is video only (the `shareEnabled` gate: `type === 'video' && shareUrl && controls !== false`). Beside a build that never had the plugin, the attribute is ignored with a warning - exactly one per page, per addon. `data-share-url` on an audio player is silent, because the share gate requires a video player.
 - **Load order.** The embed first, then the addons. Plain, `defer` or `type="module"` `<script>` tags in that order all run before the embed auto-initialises players (it scans at `DOMContentLoaded`, after every deferred and module script), so nothing else is needed. An addon loaded before the embed logs an error and does nothing; an addon registered after players were created applies only to players created afterwards (`ScarlettPlayer.create()` or a later `initAll()`), and the embed warns about it. Pages using `type="module"` import the ESM files (`embed.js`, then `embed.addon.<name>.js`) in the same order.
-- **Analytics load order.** Analytics depends on a second file loading before the first player is created. If the addon loads after `create()` has already run for a player, that player never sends beacons. Load `embed.addon.analytics.umd.cjs` (or `.js` for module pages) before any player on the page is created, the same as every other addon, to keep coverage. The DOM-ready scan already covers plain, `defer` and module scripts in document order, so the usual `<script>` ordering is enough.
+- **Analytics load order.** What a late addon costs depends on whether the build bundles analytics. The 1.28 Full build does: a player created before the addon registers uses the bundled copy and sends beacons through it, and players created afterwards use the addon. The Video and Audio builds do not, and neither will the Full build from 2.0.0: a player created before the addon registers never sends beacons. Load `embed.addon.analytics.umd.cjs` (or `.js` for module pages) before any player on the page is created, the same as every other addon. The DOM-ready scan already covers plain, `defer` and module scripts in document order, so the usual `<script>` ordering is enough.
 - **Versions.** Pin both files to the same `v<version>/` directory, or load both from `latest/`; never mix. An addon refuses to register with an embed of a different version and logs both versions, because a cached `latest/` file beside a newer one is exactly how a mismatched pair happens.
 - **Without the addon**, an attribute that needs it logs one warning naming the addon file and installs nothing; the rest of the player is unaffected. Two exceptions: a missing watermark logs a `console.error`, and in 1.28 a build that bundles the plugin (Full, and Video for watermark and share) installs the bundled copy instead. A titled video player without media session logs nothing. The full migration table below maps each attribute or option to the addon file and the builds it works beside.
+
+### Playlist controls
+
+**Video players, in the Full and Video builds, have no on-screen previous, next
+or queue buttons.** The playlist plugin registers `playlist-previous`,
+`playlist-next` and `playlist` controls, but a registered control appears only
+when the UI layout lists it. The embed's layout lists none of the three, and no
+embed attribute or `create()` option changes the layout. This is the same
+whether the plugin is the Full build's bundled copy or the addon.
+
+With the playlist plugin installed, a video player in the embed has:
+
+- auto-advance to the next item when one ends;
+- the `N` (next) and `P` (previous) keys while focus is inside the player.
+  These belong to the playlist plugin, and `data-keyboard="false"` does not
+  turn them off;
+- previous and next from media keys and the lock screen, where the browser
+  supports them and media session is installed (on video that also needs
+  `data-title`);
+- your own buttons, calling `next()`, `previous()`, `play(index)`,
+  `setShuffle()` or `setRepeat()` on `player.getPlugin('playlist')`, where
+  `player` is what `ScarlettPlayer.create()` returned.
+
+Audio players use the audio UI's own buttons, not these controls: `audio` has
+previous, next, shuffle and repeat, and `audio-mini` has previous and next.
+Neither has a queue list.
+
+To put the three controls in a video control bar, build your own player from
+the npm packages and list them in `uiPlugin({ controls })`, see the
+[playlist README](https://github.com/Hackney-Enterprises-Inc/scarlett-player/tree/main/packages/plugins/playlist#control-bar-controls).
 
 ### Migration table (attribute or option → addon file → builds)
 

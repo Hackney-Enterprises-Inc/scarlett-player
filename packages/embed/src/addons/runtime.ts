@@ -76,6 +76,29 @@ export const ADDON_VIDEO_ONLY: ReadonlySet<AddonName> = new Set([
 ]);
 
 /**
+ * The addons the audio build bundles for good. Their `use()` is refused there,
+ * so loading it is never the fix for one that ran too early.
+ */
+const ADDON_IN_AUDIO_BUILD: ReadonlySet<AddonName> = new Set(['playlist', 'mediaSession']);
+
+/**
+ * Which embed files to load before an addon, in both formats.
+ *
+ * @param name - The addon's `use()` name
+ * @returns The end of the load-order error
+ */
+function loadEmbedFirst(name: AddonName): string {
+  const inAudio = ADDON_IN_AUDIO_BUILD.has(name);
+  const builds =
+    ADDON_VIDEO_ONLY.has(name) || inAudio
+      ? 'embed.umd.cjs or embed.video.umd.cjs (ES modules: embed.js or embed.video.js)'
+      : 'embed.umd.cjs, embed.video.umd.cjs or embed.audio.umd.cjs ' +
+        '(ES modules: embed.js, embed.video.js or embed.audio.js)';
+  const note = inAudio ? ' The audio build already includes this feature.' : '';
+  return `Load ${builds} from the same version, before this addon.${note}`;
+}
+
+/**
  * The published file name for an addon, without its extension.
  *
  * @param name - The addon's `use()` name
@@ -146,7 +169,9 @@ export function runtime(): AddonRuntime {
   if (!rt) {
     throw new Error(
       '[ScarlettPlayer] addon runtime not found: an embed addon ran without ' +
-      'window.ScarlettPlayer.addonRuntime. Load embed.js (or embed.video.js) before the addon.'
+      'window.ScarlettPlayer.addonRuntime. Before the addon, load an embed build that ' +
+      'supports it, from the same version: embed or embed.video (analytics and watermark ' +
+      'also work with embed.audio), as .umd.cjs for classic script tags or .js for ES modules.'
     );
   }
   return rt;
@@ -173,7 +198,7 @@ export function registerAddon(
   const embed = host();
 
   if (!embed) {
-    console.error(`[ScarlettPlayer] ${file} loaded before the embed; load embed.js first`);
+    console.error(`[ScarlettPlayer] ${file} loaded before the embed. ${loadEmbedFirst(name)}`);
     return false;
   }
 

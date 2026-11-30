@@ -325,9 +325,11 @@ sends `{ batch: 1, sentAt, events }` and requires a compatible custom ingest:
 **Laravel v0.3.0 rejects batches (422)**. See the
 [analytics README](./packages/plugins/analytics/README.md) for the full wire
 contract and [embed README](./packages/embed/README.md) for bundle attributes.
-Analytics coverage depends on the addon loading before the first player is
-created: a late addon leaves earlier players without beacons, so load
-`embed.addon.analytics` before any `create()` call on the page.
+Load `embed.addon.analytics` before any player on the page is created. What a
+late addon costs depends on the build. In the 1.28 Full build, players created
+before it use the bundled analytics and still send beacons. In a build that
+needs the addon (Video and Audio, and Full from 2.0.0), those players never
+send any.
 
 On hls.js HLS, the core `media:segment` event reports measured fragment
 `durationMs`, `bytes`, `ok` and `kind`; analytics includes interval segment

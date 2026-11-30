@@ -92,8 +92,11 @@ five plugins a build carries today are still bundled in the builds that carried 
 beside those builds (the Audio build refuses the playlist and media-session
 addons). An addon registers its
 plugin through `ScarlettPlayer.use()` and reaches core and the UI only through
-the embed's frozen `ScarlettPlayer.addonRuntime`, so its control lands in the
-embed's own control bar (the UI control registry is per module copy). The
+the embed's frozen `ScarlettPlayer.addonRuntime`, so a control it registers
+reaches the embed's own registry (the UI control registry is per module copy).
+Registering does not place a control: the embed's layout lists share, clip and
+chapters, but not the playlist's three
+([Playlist controls](../packages/embed/README.md#playlist-controls)). The
 builds stay as they are in 1.28; new features are addons. Load order, the
 version rule, the per-addon builds each works beside and the clips CSRF opt-in
 are in the [embed README's Addons section](../packages/embed/README.md#addons).
