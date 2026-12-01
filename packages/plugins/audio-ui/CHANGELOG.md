@@ -1,5 +1,11 @@
 # @scarlett-player/audio-ui
 
+## 1.28.1
+
+### Patch Changes
+
+- [#148](https://github.com/Hackney-Enterprises-Inc/scarlett-player/pull/148) [`84e41c7`](https://github.com/Hackney-Enterprises-Inc/scarlett-player/commit/84e41c797efaeab1d93e9d563652268db039fb16) Thanks [@alexhackney](https://github.com/alexhackney)! - Fix a track without a cover keeping the previous track's artwork. Artwork now comes only from `poster` state: if your own code emits `playlist:change`, set `poster` to the track's artwork (or `''`) instead of relying on the event payload.
+
 ## 1.28.0
 
 ## 1.27.1

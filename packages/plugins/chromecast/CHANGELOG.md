@@ -1,5 +1,7 @@
 # @scarlett-player/chromecast
 
+## 1.28.1
+
 ## 1.28.0
 
 ## 1.27.1

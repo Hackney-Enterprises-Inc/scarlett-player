@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.28.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @scarlett-player/core@1.28.1
+
 ## 1.28.0
 
 ### Minor Changes

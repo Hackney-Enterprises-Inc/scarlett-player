@@ -1,5 +1,11 @@
 # @scarlett-player/ui
 
+## 1.28.1
+
+### Patch Changes
+
+- [#148](https://github.com/Hackney-Enterprises-Inc/scarlett-player/pull/148) [`84e41c7`](https://github.com/Hackney-Enterprises-Inc/scarlett-player/commit/84e41c797efaeab1d93e9d563652268db039fb16) Thanks [@alexhackney](https://github.com/alexhackney)! - Screen readers now announce the selected choice in the settings menu.
+
 ## 1.28.0
 
 ### Minor Changes
