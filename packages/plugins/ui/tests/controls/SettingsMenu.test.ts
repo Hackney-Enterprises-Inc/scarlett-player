@@ -2551,6 +2551,83 @@ describe("SettingsMenu - checked state announcements", () => {
     expect(radio("off")).toBe(off);
   });
 
+  it("distinguishes Off from a text track whose id is off", () => {
+    const offTrack: TextTrack = {
+      id: "off",
+      label: "Literal off track",
+      language: "en",
+      kind: "subtitles",
+      active: false,
+    };
+    const emptyIdTrack: TextTrack = {
+      ...offTrack,
+      id: "",
+      label: "Empty id track",
+    };
+    openPicker("Captions", {
+      textTracks: [offTrack, emptyIdTrack],
+      currentTextTrack: null,
+    });
+
+    const group = el.querySelector('[role="group"][aria-label="Captions"]')!;
+    const radios = Array.from(
+      group.querySelectorAll<HTMLElement>('[role="menuitemradio"]'),
+    );
+    const offAction = radios[0];
+    const offTrackRow = radios[1];
+    const checkedLabels = (): string[] =>
+      radios
+        .filter((item) => item.getAttribute("aria-checked") === "true")
+        .map((item) => item.querySelector("span")?.textContent ?? "");
+
+    expect(checkedLabels()).toEqual(["Off"]);
+    expect(offAction.getAttribute("data-id")).toBe("off");
+    expect(offTrackRow.getAttribute("data-id")).toBe("off");
+
+    change("currentTextTrack", offTrack);
+    expect(checkedLabels()).toEqual(["Literal off track"]);
+    expect(el.querySelector('[aria-label="Captions"]')).toBe(group);
+    expect(group.querySelectorAll('[role="menuitemradio"]')[0]).toBe(offAction);
+    expect(group.querySelectorAll('[role="menuitemradio"]')[1]).toBe(
+      offTrackRow,
+    );
+
+    change("currentTextTrack", emptyIdTrack);
+    expect(checkedLabels()).toEqual(["Empty id track"]);
+    change("currentTextTrack", null);
+    expect(checkedLabels()).toEqual(["Off"]);
+
+    offAction.click();
+    expect(api.emit).toHaveBeenCalledWith("track:text", { trackId: null });
+    expect(menu!.isMenuOpen()).toBe(false);
+
+    menu!.destroy();
+    api = createMockApi({ textTracks: [offTrack], currentTextTrack: offTrack });
+    menu = new SettingsMenu(api);
+    el = menu.render();
+    document.body.appendChild(el);
+    gear().click();
+    Array.from(el.querySelectorAll<HTMLElement>(".sp-settings-panel__row"))
+      .find(
+        (row) =>
+          row.querySelector(".sp-settings-panel__label")?.textContent ===
+          "Captions",
+      )!
+      .click();
+    const selectedRadios = Array.from(
+      el.querySelectorAll<HTMLElement>('[role="menuitemradio"]'),
+    );
+    expect(
+      selectedRadios
+        .filter((item) => item.getAttribute("aria-checked") === "true")
+        .map((item) => item.querySelector("span")?.textContent ?? ""),
+    ).toEqual(["Literal off track"]);
+    Array.from(el.querySelectorAll<HTMLElement>('[role="menuitemradio"]'))
+      .find((item) => item.textContent?.includes("Literal off track"))!
+      .click();
+    expect(api.emit).toHaveBeenCalledWith("track:text", { trackId: "off" });
+  });
+
   it.each<[string, (typeof AUDIO)[number] | null, string[]]>([
     ["an active rendition", AUDIO[1], ["audio-1"]],
     ["no active rendition", null, []],
