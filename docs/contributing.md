@@ -463,8 +463,13 @@ The job runs only when the GitHub Actions variable `SLACK_RELEASE_NOTIFY` is
 Without an effective `true` value the whole job is skipped. A repository
 variable overrides an organization variable of the same name that the
 repository inherits, so to keep Slack off while an inherited value is `true`,
-set the repository variable to `false`. Setting it to `true` applies to eligible
-future releases only. It sends nothing for releases already published. The
+set the repository variable to `false`. Setting it to `true` applies to
+eligible future releases, with one caveat: GitHub documents that re-running
+failed jobs also retries their dependents and can reuse the outputs of
+successful jobs (https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs),
+so retrying a failed CDN job may announce a release that is already published
+if GitHub reads the changed value on the retry and the notify prerequisites
+pass; whether GitHub reads the changed value on a retry is unverified. The
 variable controls only the `notify` job: running the script by hand and the CI
 dry run do not read it.
 
