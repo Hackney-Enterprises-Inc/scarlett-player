@@ -2219,19 +2219,39 @@ Actions > Release > Run workflow on `main`. Packages already on npm are
 skipped. Do not use "Re-run jobs" on the failed run: it would version the old
 merge commit again and stop when `main` already has the release commit.
 
-Once a release is fully out (npm, demo, tag, GitHub release and CDN), the
-`notify` job posts one Slack message with the version, the changelog entries
-(de-duplicated across packages) and links to the release, the run, npm and the
-CDN. It is skipped on ordinary merges and on any failed release. It needs the
-repository secret `SLACK_RELEASE_WEBHOOK_URL`, an incoming-webhook URL that fixes
-the channel; keep it in Doppler and let the Doppler sync mirror it, like the
-`B2_*` values. Without the secret the job logs a warning and stays green. For
-the first release, point the webhook at a private test channel and re-point it
-afterwards.
+Slack release notifications are opt-in. When enabled, once a release is fully
+out (npm, demo, tag, GitHub release and CDN), the `notify` job posts one Slack
+message with the version, the changelog entries (de-duplicated across packages)
+and links to the release, the run, npm and the CDN. It is skipped on ordinary
+merges and on any failed release.
+
+The job runs only when the GitHub Actions variable `SLACK_RELEASE_NOTIFY` is
+`true`. GitHub ignores case in this comparison, so `TRUE` enables it too.
+Without an effective `true` value the whole job is skipped. A repository
+variable overrides an organization variable of the same name that the
+repository inherits, so to keep Slack off while an inherited value is `true`,
+set the repository variable to `false`. Setting it to `true` applies to
+eligible future releases, with one caveat: GitHub documents that re-running
+failed jobs also retries their dependents and can reuse the outputs of
+successful jobs (https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs),
+so retrying a failed CDN job may announce a release that is already published
+if GitHub reads the changed value on the retry and the notify prerequisites
+pass; whether GitHub reads the changed value on a retry is unverified. The
+variable controls only the `notify` job: running the script by hand and the CI
+dry run do not read it.
+
+An enabled job also needs the repository secret `SLACK_RELEASE_WEBHOOK_URL`, an
+incoming-webhook URL that fixes the channel. Keep it in Doppler and let the
+Doppler sync mirror it, like the `B2_*` values; the secret can stay in place
+while notifications are off. Without the secret the job logs a warning and stays
+green. For an approved delivery test, point the webhook at a private test
+channel and re-point it afterwards.
 
 To preview the message without sending it:
 `node scripts/release-notify.mjs --dry-run --version <version>`. It never reads
-the secret and makes no network call.
+the webhook secret and never posts to Slack. If `GH_TOKEN` is set, it also reads
+the GitHub release through `gh` to report the dedupe marker; unset `GH_TOKEN`
+for an offline preview.
 
 A message goes out once per release: after Slack accepts it, the script appends
 an invisible `<!-- slack-notified -->` marker to the GitHub release body, and a
@@ -2247,10 +2267,12 @@ post arrived. A non-2xx response from Slack means it was not sent.
 
 If npm published but the demo step failed, the tag exists and the release job
 fails, so `notify` (and `cdn`) are skipped, and a rerun finds the tag and skips
-them again. No Slack message is ever sent for that release. Recover by hand:
-finish the CDN upload with `doppler run -- ./scripts/upload-cdn.sh`, then
-preview with `node scripts/release-notify.mjs --dry-run --version <version>`
-and post the message to the channel manually.
+them again. The workflow never sends a Slack message for that release. Recover
+by hand: finish the CDN upload with `doppler run -- ./scripts/upload-cdn.sh`.
+Announcing it in Slack is a separate, optional step, and not needed while
+notifications are paused: preview with
+`node scripts/release-notify.mjs --dry-run --version <version>` and post the
+message to the channel manually.
 
 The CI dry-run step fails if a version's changelog section has entries the
 parser cannot read, which means the changelog format changed and

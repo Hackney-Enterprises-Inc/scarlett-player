@@ -445,18 +445,36 @@ nothing and only rebuilds the demo. Versions are never bumped by hand.</p>
 Actions &gt; Release &gt; Run workflow on <code>main</code>. Packages already on npm are
 skipped. Do not use &quot;Re-run jobs&quot; on the failed run: it would version the old
 merge commit again and stop when <code>main</code> already has the release commit.</p>
-<p>Once a release is fully out (npm, demo, tag, GitHub release and CDN), the
-<code>notify</code> job posts one Slack message with the version, the changelog entries
-(de-duplicated across packages) and links to the release, the run, npm and the
-CDN. It is skipped on ordinary merges and on any failed release. It needs the
-repository secret <code>SLACK_RELEASE_WEBHOOK_URL</code>, an incoming-webhook URL that fixes
-the channel; keep it in Doppler and let the Doppler sync mirror it, like the
-<code>B2_*</code> values. Without the secret the job logs a warning and stays green. For
-the first release, point the webhook at a private test channel and re-point it
-afterwards.</p>
+<p>Slack release notifications are opt-in. When enabled, once a release is fully
+out (npm, demo, tag, GitHub release and CDN), the <code>notify</code> job posts one Slack
+message with the version, the changelog entries (de-duplicated across packages)
+and links to the release, the run, npm and the CDN. It is skipped on ordinary
+merges and on any failed release.</p>
+<p>The job runs only when the GitHub Actions variable <code>SLACK_RELEASE_NOTIFY</code> is
+<code>true</code>. GitHub ignores case in this comparison, so <code>TRUE</code> enables it too.
+Without an effective <code>true</code> value the whole job is skipped. A repository
+variable overrides an organization variable of the same name that the
+repository inherits, so to keep Slack off while an inherited value is <code>true</code>,
+set the repository variable to <code>false</code>. Setting it to <code>true</code> applies to
+eligible future releases, with one caveat: GitHub documents that re-running
+failed jobs also retries their dependents and can reuse the outputs of
+successful jobs (<a href="https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs">https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs</a>),
+so retrying a failed CDN job may announce a release that is already published
+if GitHub reads the changed value on the retry and the notify prerequisites
+pass; whether GitHub reads the changed value on a retry is unverified. The
+variable controls only the <code>notify</code> job: running the script by hand and the CI
+dry run do not read it.</p>
+<p>An enabled job also needs the repository secret <code>SLACK_RELEASE_WEBHOOK_URL</code>, an
+incoming-webhook URL that fixes the channel. Keep it in Doppler and let the
+Doppler sync mirror it, like the <code>B2_*</code> values; the secret can stay in place
+while notifications are off. Without the secret the job logs a warning and stays
+green. For an approved delivery test, point the webhook at a private test
+channel and re-point it afterwards.</p>
 <p>To preview the message without sending it:
 <code>node scripts/release-notify.mjs --dry-run --version &lt;version&gt;</code>. It never reads
-the secret and makes no network call.</p>
+the webhook secret and never posts to Slack. If <code>GH_TOKEN</code> is set, it also reads
+the GitHub release through <code>gh</code> to report the dedupe marker; unset <code>GH_TOKEN</code>
+for an offline preview.</p>
 <p>A message goes out once per release: after Slack accepts it, the script appends
 an invisible <code>&lt;!-- slack-notified --&gt;</code> marker to the GitHub release body, and a
 re-run sees it and stops. If the notify job fails, retry it with &quot;Re-run failed
@@ -469,10 +487,12 @@ Slack channel before re-running the job; a re-run posts a duplicate if the first
 post arrived. A non-2xx response from Slack means it was not sent.</p>
 <p>If npm published but the demo step failed, the tag exists and the release job
 fails, so <code>notify</code> (and <code>cdn</code>) are skipped, and a rerun finds the tag and skips
-them again. No Slack message is ever sent for that release. Recover by hand:
-finish the CDN upload with <code>doppler run -- ./scripts/upload-cdn.sh</code>, then
-preview with <code>node scripts/release-notify.mjs --dry-run --version &lt;version&gt;</code>
-and post the message to the channel manually.</p>
+them again. The workflow never sends a Slack message for that release. Recover
+by hand: finish the CDN upload with <code>doppler run -- ./scripts/upload-cdn.sh</code>.
+Announcing it in Slack is a separate, optional step, and not needed while
+notifications are paused: preview with
+<code>node scripts/release-notify.mjs --dry-run --version &lt;version&gt;</code> and post the
+message to the channel manually.</p>
 <p>The CI dry-run step fails if a version&#39;s changelog section has entries the
 parser cannot read, which means the changelog format changed and
 <code>scripts/release-notify/summary.mjs</code> needs updating.</p>
