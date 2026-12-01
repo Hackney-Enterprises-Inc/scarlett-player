@@ -962,6 +962,244 @@ describe('playlist state updates', () => {
   });
 });
 
+describe('artwork', () => {
+  const FIRST = 'https://example.com/one.jpg';
+
+  let plugin: IAudioUIPlugin;
+  let mockApi: ReturnType<typeof createMockApi>;
+  let state: Record<string, unknown>;
+
+  const img = (): HTMLImageElement =>
+    plugin.getElement()?.querySelector('.scarlett-audio__artwork img') as HTMLImageElement;
+
+  /** Mount a plugin whose mocked state is read live from `state`. */
+  const mount = async (
+    config: Parameters<typeof createAudioUIPlugin>[0] = {},
+    poster = '',
+  ): Promise<void> => {
+    plugin = createAudioUIPlugin(config);
+    mockApi = createMockApi();
+    state = {
+      playing: false,
+      currentTime: 0,
+      duration: 100,
+      volume: 1,
+      muted: false,
+      title: '',
+      poster,
+    };
+    mockApi.getState.mockImplementation((key: string) => state[key]);
+    await plugin.init(mockApi);
+  };
+
+  /** Write the poster state and notify the registered state subscriber. */
+  const setPoster = (poster: string): void => {
+    state.poster = poster;
+    mockApi.subscribeToState.mock.calls[0][0]({ key: 'poster', value: poster });
+  };
+
+  afterEach(async () => {
+    await plugin.destroy();
+  });
+
+  it('drops the previous cover when the poster clears', async () => {
+    await mount({}, FIRST);
+    expect(img().getAttribute('src')).toBe(FIRST);
+
+    setPoster('');
+
+    expect(img().getAttribute('src')).toBeNull();
+    expect(img().hasAttribute('hidden')).toBe(true);
+  });
+
+  const SECOND = 'https://example.com/two.jpg';
+  const FALLBACK = 'https://example.com/default.jpg';
+  const LAYOUTS = ['full', 'compact', 'mini'] as const;
+
+  const placeholder = (): Element | null =>
+    plugin.getElement()?.querySelector('.scarlett-audio__artwork-placeholder') ?? null;
+
+  const artistText = (): string | null | undefined =>
+    plugin.getElement()?.querySelector('.scarlett-audio__artist')?.textContent;
+
+  /** Invoke the handler the plugin registered for an event. */
+  const fire = (event: string, payload?: unknown): void => {
+    const call = mockApi.on.mock.calls.find(([name]) => name === event);
+    (call?.[1] as (data: unknown) => void)(payload);
+  };
+
+  /** Both tick paths: a currentTime state change and a timeupdate event. */
+  const tick = (time: number): void => {
+    state.currentTime = time;
+    mockApi.subscribeToState.mock.calls[0][0]({ key: 'currentTime', value: time });
+    fire('playback:timeupdate', { currentTime: time });
+  };
+
+  /** The tile shows `url`, with no music icon over it. */
+  const expectCover = (url: string): void => {
+    expect(img().getAttribute('src')).toBe(url);
+    expect(img().hasAttribute('hidden')).toBe(false);
+    expect(placeholder()?.hasAttribute('hidden') ?? true).toBe(true);
+  };
+
+  /** The tile is empty: no source, and the music icon in the full layout only. */
+  const expectEmpty = (layout: string): void => {
+    expect(img().getAttribute('src')).toBeNull();
+    expect(img().hasAttribute('hidden')).toBe(true);
+    if (layout === 'full') {
+      expect(placeholder()?.hasAttribute('hidden')).toBe(false);
+    } else {
+      expect(placeholder()).toBeNull();
+    }
+  };
+
+  describe.each(LAYOUTS)('%s layout', (layout) => {
+    it('mounts empty when there is no poster or default', async () => {
+      await mount({ layout });
+
+      expectEmpty(layout);
+    });
+
+    it('follows the poster through clear and replacement', async () => {
+      await mount({ layout }, FIRST);
+      expectCover(FIRST);
+
+      setPoster('');
+      expectEmpty(layout);
+
+      setPoster(SECOND);
+      expectCover(SECOND);
+    });
+
+    it('restores the configured default when the poster clears', async () => {
+      await mount({ layout, defaultArtwork: FALLBACK });
+      expectCover(FALLBACK);
+
+      setPoster(FIRST);
+      expectCover(FIRST);
+
+      setPoster('');
+      expectCover(FALLBACK);
+    });
+
+    it.each([
+      ['absent', undefined],
+      ['empty', ''],
+    ])('stays empty after a playlist event with %s artwork, across ticks', async (_, artwork) => {
+      await mount({ layout }, FIRST);
+
+      setPoster('');
+      fire('playlist:change', { track: { title: 'Two', artwork }, index: 1 });
+      tick(1);
+      tick(2);
+
+      expectEmpty(layout);
+    });
+
+    it('does not rewrite an unchanged source on ticks', async () => {
+      await mount({ layout }, FIRST);
+      const observer = new MutationObserver(() => {});
+      observer.observe(img(), { attributes: true, attributeFilter: ['src'] });
+
+      tick(1);
+      tick(2);
+
+      expect(observer.takeRecords()).toHaveLength(0);
+      observer.disconnect();
+    });
+  });
+
+  it('ignores playlist event artwork that conflicts with the poster', async () => {
+    await mount({}, FIRST);
+
+    setPoster('');
+    fire('playlist:change', { track: { title: 'Two', artwork: FIRST }, index: 1 });
+    tick(1);
+    expectEmpty('full');
+
+    setPoster(SECOND);
+    fire('playlist:change', { track: { title: 'Three', artwork: FIRST }, index: 2 });
+    expectCover(SECOND);
+  });
+
+  it('keeps the media poster on queue-only playlist events', async () => {
+    await mount({}, FIRST);
+
+    // Removing the selected entry reports its neighbour without switching media.
+    fire('playlist:change', { track: { title: 'Neighbour', artwork: SECOND }, index: 0 });
+    expectCover(FIRST);
+
+    // Clearing the queue reports no track.
+    fire('playlist:change', { track: null, index: -1 });
+    expectCover(FIRST);
+  });
+
+  it('updates the artist from playlist events', async () => {
+    await mount();
+
+    fire('playlist:change', { track: { title: 'One', artist: 'First Artist' }, index: 0 });
+    expect(artistText()).toBe('First Artist');
+
+    fire('playlist:change', { track: { title: 'Two' }, index: 1 });
+    expect(artistText()).toBe('-');
+  });
+
+  it('renders the empty tile and later covers across layout rebuilds', async () => {
+    await mount({}, FIRST);
+    setPoster('');
+
+    for (const layout of ['compact', 'mini', 'full'] as const) {
+      plugin.setLayout(layout);
+      expectEmpty(layout);
+    }
+
+    // Updates must reach the rebuilt nodes, not the detached ones.
+    plugin.setLayout('compact');
+    setPoster(SECOND);
+    expectCover(SECOND);
+
+    plugin.setLayout('full');
+    expectCover(SECOND);
+    setPoster('');
+    expectEmpty('full');
+  });
+
+  it('restores the default across layout rebuilds', async () => {
+    await mount({ defaultArtwork: FALLBACK }, FIRST);
+    setPoster('');
+
+    for (const layout of ['compact', 'mini', 'full'] as const) {
+      plugin.setLayout(layout);
+      expectCover(FALLBACK);
+    }
+  });
+
+  it('hides empty tile contents even against a host display rule', async () => {
+    await mount();
+
+    const css = Array.from(document.head.querySelectorAll('style'))
+      .map((style) => style.textContent)
+      .join('\n');
+    expect(css).toMatch(
+      /\.scarlett-audio__artwork img\[hidden\],\s*\.scarlett-audio__artwork-placeholder\[hidden\]\s*\{\s*display: none;/,
+    );
+  });
+
+  it('renders no tile when artwork is disabled', async () => {
+    await mount({ showArtwork: false, defaultArtwork: FALLBACK }, FIRST);
+
+    for (const layout of LAYOUTS) {
+      plugin.setLayout(layout);
+      setPoster('');
+      setPoster(SECOND);
+
+      expect(plugin.getElement()?.querySelector('.scarlett-audio__artwork')).toBeNull();
+      expect(plugin.getElement()?.querySelector('img')).toBeNull();
+      expect(placeholder()).toBeNull();
+    }
+  });
+});
+
 describe('icon writes', () => {
   let plugin: IAudioUIPlugin;
   let mockApi: ReturnType<typeof createMockApi>;
