@@ -40483,24 +40483,26 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           const qualities = this.api.getState("qualities") || [];
           const currentQuality = this.api.getState("currentQuality");
           const activeId = currentQuality?.id || "auto";
-          const autoItem = this.createMenuItem("Auto", "auto", activeId === "auto");
+          const group = this.createChoiceGroup("Quality");
+          const autoItem = this.createChoiceItem("Auto", "auto", activeId === "auto");
           autoItem.addEventListener("click", (e) => {
             e.preventDefault();
             this.selectQuality("auto");
           });
-          this.panel.appendChild(autoItem);
+          group.appendChild(autoItem);
           const sorted = [...qualities].sort(
             (a, b) => b.height - a.height
           );
           for (const q of sorted) {
             if (q.id === "auto") continue;
-            const item = this.createMenuItem(q.label, q.id, q.id === activeId);
+            const item = this.createChoiceItem(q.label, q.id, q.id === activeId);
             item.addEventListener("click", (e) => {
               e.preventDefault();
               this.selectQuality(q.id);
             });
-            this.panel.appendChild(item);
+            group.appendChild(item);
           }
+          this.panel.appendChild(group);
         }
         renderSpeedPanel() {
           this.panel.innerHTML = "";
@@ -40508,15 +40510,21 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           const header = this.createSubHeader("Speed");
           this.panel.appendChild(header);
           const currentRate = this.api.getState("playbackRate") ?? 1;
+          const group = this.createChoiceGroup("Speed");
           for (const opt of SPEED_OPTIONS) {
             const isActive = Math.abs(currentRate - opt.value) < 0.01;
-            const item = this.createMenuItem(opt.label, String(opt.value), isActive);
+            const item = this.createChoiceItem(
+              opt.label,
+              String(opt.value),
+              isActive
+            );
             item.addEventListener("click", (e) => {
               e.preventDefault();
               this.selectSpeed(opt.value);
             });
-            this.panel.appendChild(item);
+            group.appendChild(item);
           }
+          this.panel.appendChild(group);
         }
         renderCaptionsPanel() {
           this.panel.innerHTML = "";
@@ -40525,21 +40533,28 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           this.panel.appendChild(header);
           const textTracks = this.api.getState("textTracks") || [];
           const currentTextTrack = this.api.getState("currentTextTrack");
-          const activeId = currentTextTrack?.id || "off";
-          const offItem = this.createMenuItem("Off", "off", activeId === "off");
+          const activeId = currentTextTrack?.id ?? null;
+          const group = this.createChoiceGroup("Captions");
+          const offItem = this.createChoiceItem("Off", "off", activeId === null);
+          offItem.setAttribute("data-settings-action", "captions-off");
           offItem.addEventListener("click", (e) => {
             e.preventDefault();
             this.selectCaption(null);
           });
-          this.panel.appendChild(offItem);
+          group.appendChild(offItem);
           for (const track of textTracks) {
-            const item = this.createMenuItem(track.label, track.id, track.id === activeId);
+            const item = this.createChoiceItem(
+              track.label,
+              track.id,
+              activeId !== null && track.id === activeId
+            );
             item.addEventListener("click", (e) => {
               e.preventDefault();
               this.selectCaption(track.id);
             });
-            this.panel.appendChild(item);
+            group.appendChild(item);
           }
+          this.panel.appendChild(group);
           const styleApi = this.getCaptionStyleApi();
           if (styleApi) {
             const hasOverrides = Object.keys(styleApi.getCaptionStyleOverrides()).length > 0;
@@ -40569,7 +40584,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
             const valueLabel = value === void 0 ? "Default" : def.options.find((opt) => opt.value === value)?.label ?? String(value);
             this.panel.appendChild(this.createMainRow(def.label, valueLabel, () => this.showPanel(def.panel)));
           }
-          const resetItem = this.createMenuItem("Reset", "reset", false);
+          const resetItem = this.createMenuItem("Reset", "reset");
           resetItem.addEventListener("click", (e) => {
             e.preventDefault();
             this.getCaptionStyleApi()?.resetCaptionStyle();
@@ -40579,9 +40594,9 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         }
         /**
          * Render the option list for one caption style field: "Default" plus the
-         * field's options. The checkmark follows the viewer's own choice, so
-         * "Default" is checked while the viewer has not set the field, even when an
-         * integrator default is in effect.
+         * field's options. The checked state (checkmark and `aria-checked`) follows
+         * the viewer's own choice, so "Default" is checked while the viewer has not
+         * set the field, even when an integrator default is in effect.
          *
          * @param panel - The option panel to render
          */
@@ -40595,20 +40610,30 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           this.lastCaptionStyleJson = this.captionStyleJson();
           if (!styleApi) return;
           const override = styleApi.getCaptionStyleOverrides()[def.field];
-          const defaultItem = this.createMenuItem("Default", "default", override === void 0);
+          const group = this.createChoiceGroup(def.label);
+          const defaultItem = this.createChoiceItem(
+            "Default",
+            "default",
+            override === void 0
+          );
           defaultItem.addEventListener("click", (e) => {
             e.preventDefault();
             this.selectCaptionStyle(def.field, null);
           });
-          this.panel.appendChild(defaultItem);
+          group.appendChild(defaultItem);
           for (const opt of def.options) {
-            const item = this.createMenuItem(opt.label, String(opt.value), opt.value === override);
+            const item = this.createChoiceItem(
+              opt.label,
+              String(opt.value),
+              opt.value === override
+            );
             item.addEventListener("click", (e) => {
               e.preventDefault();
               this.selectCaptionStyle(def.field, opt.value);
             });
-            this.panel.appendChild(item);
+            group.appendChild(item);
           }
+          this.panel.appendChild(group);
         }
         /**
          * Apply one caption style choice and return to the caption style screen.
@@ -40631,14 +40656,20 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           const audioTracks = this.api.getState("audioTracks") || [];
           const currentAudioTrack = this.api.getState("currentAudioTrack");
           const activeId = currentAudioTrack?.id ?? null;
+          const group = this.createChoiceGroup("Audio");
           for (const track of audioTracks) {
-            const item = this.createMenuItem(track.label, track.id, track.id === activeId);
+            const item = this.createChoiceItem(
+              track.label,
+              track.id,
+              track.id === activeId
+            );
             item.addEventListener("click", (e) => {
               e.preventDefault();
               this.selectAudioTrack(track.id);
             });
-            this.panel.appendChild(item);
+            group.appendChild(item);
           }
+          this.panel.appendChild(group);
         }
         selectAudioTrack(trackId) {
           this.api.emit("track:audio", { trackId });
@@ -40647,11 +40678,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         updateAudioActiveStates() {
           const currentAudioTrack = this.api.getState("currentAudioTrack");
           const activeId = currentAudioTrack?.id ?? null;
-          const items = this.panel.querySelectorAll(".sp-settings-panel__item");
-          items.forEach((item) => {
-            const id = item.getAttribute("data-id");
-            item.classList.toggle("sp-settings-panel__item--active", id === activeId);
-          });
+          this.updateCheckedStates((id) => id === activeId);
         }
         selectCaption(trackId) {
           this.api.emit("track:text", { trackId });
@@ -40659,11 +40686,12 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         }
         updateCaptionsActiveStates() {
           const currentTextTrack = this.api.getState("currentTextTrack");
-          const activeId = currentTextTrack?.id || "off";
-          const items = this.panel.querySelectorAll(".sp-settings-panel__item");
-          items.forEach((item) => {
-            const id = item.getAttribute("data-id");
-            item.classList.toggle("sp-settings-panel__item--active", id === activeId);
+          const activeId = currentTextTrack?.id ?? null;
+          this.updateCheckedStates((id, item) => {
+            if (item.getAttribute("data-settings-action") === "captions-off") {
+              return activeId === null;
+            }
+            return activeId !== null && id === activeId;
           });
         }
         /**
@@ -40695,17 +40723,72 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           });
           return header;
         }
-        createMenuItem(label, dataId, isActive) {
-          const item = createElement("div", {
-            className: `sp-settings-panel__item${isActive ? " sp-settings-panel__item--active" : ""}`
+        /**
+         * Build the named group that holds one picker's choices.
+         *
+         * @param label - Accessible name of the group
+         * @returns The empty group element
+         */
+        createChoiceGroup(label) {
+          const group = createElement("div");
+          group.setAttribute("role", "group");
+          group.setAttribute("aria-label", label);
+          return group;
+        }
+        /**
+         * Build one choice of a picker: a menu item announced as a radio button.
+         *
+         * @param label - Visible text
+         * @param dataId - Value of the `data-id` attribute
+         * @param checked - Whether this choice is the selected one
+         * @returns The choice element
+         */
+        createChoiceItem(label, dataId, checked) {
+          const item = this.createMenuItem(label, dataId);
+          item.setAttribute("role", "menuitemradio");
+          this.setChecked(item, checked);
+          return item;
+        }
+        /**
+         * Show and announce whether a choice is selected. The one writer of the
+         * checkmark class and `aria-checked`, so the two cannot disagree.
+         *
+         * @param item - A choice from {@link SettingsMenu.createChoiceItem}
+         * @param checked - Whether it is the selected one
+         */
+        setChecked(item, checked) {
+          item.classList.toggle("sp-settings-panel__item--active", checked);
+          setAttr(item, "aria-checked", String(checked));
+        }
+        /**
+         * Re-apply the checked state of every choice in the open picker, in place.
+         *
+         * @param isChecked - Whether the choice with this `data-id` is selected
+         */
+        updateCheckedStates(isChecked) {
+          this.panel.querySelectorAll('[role="menuitemradio"]').forEach((item) => {
+            this.setChecked(item, isChecked(item.getAttribute("data-id"), item));
           });
+        }
+        /**
+         * Build a plain menu item that clicks itself on Enter or Space.
+         *
+         * @param label - Visible text
+         * @param dataId - Value of the `data-id` attribute
+         * @returns The item element
+         */
+        createMenuItem(label, dataId) {
+          const item = createElement("div", { className: "sp-settings-panel__item" });
           item.setAttribute("role", "menuitem");
           item.setAttribute("tabindex", "0");
           item.setAttribute("data-id", dataId);
           const labelEl = createElement("span");
           labelEl.textContent = label;
-          const check = createElement("span", { className: "sp-settings-panel__check" });
+          const check = createElement("span", {
+            className: "sp-settings-panel__check"
+          });
           check.innerHTML = icons.checkmark;
+          check.setAttribute("aria-hidden", "true");
           item.appendChild(labelEl);
           item.appendChild(check);
           item.addEventListener("keydown", (e) => {
@@ -40735,27 +40818,19 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         updateQualityActiveStates() {
           const currentQuality = this.api.getState("currentQuality");
           const activeId = currentQuality?.id || "auto";
-          const items = this.panel.querySelectorAll(".sp-settings-panel__item");
-          items.forEach((item) => {
-            const id = item.getAttribute("data-id");
-            item.classList.toggle("sp-settings-panel__item--active", id === activeId);
-          });
+          this.updateCheckedStates((id) => id === activeId);
         }
         updateSpeedActiveStates() {
           const currentRate = this.api.getState("playbackRate") ?? 1;
-          const items = this.panel.querySelectorAll(".sp-settings-panel__item");
-          items.forEach((item) => {
-            const id = item.getAttribute("data-id");
-            const value = parseFloat(id || "1");
-            item.classList.toggle(
-              "sp-settings-panel__item--active",
-              Math.abs(currentRate - value) < 0.01
-            );
-          });
+          this.updateCheckedStates(
+            (id) => Math.abs(currentRate - parseFloat(id || "1")) < 0.01
+          );
         }
         getFocusableItems() {
           return Array.from(
-            this.panel.querySelectorAll('[role="menuitem"]')
+            this.panel.querySelectorAll(
+              '[role="menuitem"], [role="menuitemradio"]'
+            )
           );
         }
         focusFirstItem() {
@@ -48529,6 +48604,11 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       opacity: 0.3;
     }
 
+    .${prefix}__artwork img[hidden],
+    .${prefix}__artwork-placeholder[hidden] {
+      display: none;
+    }
+
     .${prefix}__info {
       flex: 1;
       min-width: 0;
@@ -48751,6 +48831,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
     let lastUpdateTimestamp = 0;
     let isPlaying = false;
     let artworkImg = null;
+    let artworkPlaceholder = null;
     let titleEl = null;
     let artistEl = null;
     let progressFill = null;
@@ -48810,6 +48891,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         container.innerHTML = buildMiniLayout();
       }
       artworkImg = container.querySelector(`.${prefix}__artwork img`);
+      artworkPlaceholder = container.querySelector(`.${prefix}__artwork-placeholder`);
       titleEl = container.querySelector(`.${prefix}__title`);
       artistEl = container.querySelector(`.${prefix}__artist`);
       progressFill = container.querySelector(`.${prefix}__progress-fill`);
@@ -48827,8 +48909,8 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       return `
       ${mergedConfig.showArtwork ? `
         <div class="${prefix}__artwork">
-          <img src="${mergedConfig.defaultArtwork || ""}" alt="Album art" />
-          ${!mergedConfig.defaultArtwork ? `<div class="${prefix}__artwork-placeholder">${ICONS.music}</div>` : ""}
+          <img alt="Album art" hidden />
+          <div class="${prefix}__artwork-placeholder" hidden>${ICONS.music}</div>
         </div>
       ` : ""}
       <div class="${prefix}__info">
@@ -48865,7 +48947,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       return `
       ${mergedConfig.showArtwork ? `
         <div class="${prefix}__artwork">
-          <img src="${mergedConfig.defaultArtwork || ""}" alt="Album art" />
+          <img alt="Album art" hidden />
         </div>
       ` : ""}
       <div class="${prefix}__info">
@@ -48889,7 +48971,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       <button class="${prefix}__btn ${prefix}__btn--primary ${prefix}__btn--play" title="Play" aria-label="Play">${ICONS.play}</button>
       ${mergedConfig.showArtwork ? `
         <div class="${prefix}__artwork">
-          <img src="${mergedConfig.defaultArtwork || ""}" alt="Album art" />
+          <img alt="Album art" hidden />
         </div>
       ` : ""}
       <div class="${prefix}__info">
@@ -48993,6 +49075,17 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       el.dataset.icon = icon;
       el.innerHTML = icon;
     };
+    const renderArtwork = () => {
+      if (!api || !artworkImg) return;
+      const url = api.getState("poster") || mergedConfig.defaultArtwork || "";
+      if (!url) {
+        artworkImg.removeAttribute("src");
+      } else if (artworkImg.getAttribute("src") !== url) {
+        artworkImg.setAttribute("src", url);
+      }
+      artworkImg.toggleAttribute("hidden", !url);
+      artworkPlaceholder?.toggleAttribute("hidden", Boolean(url));
+    };
     const updateUI = () => {
       if (!api || !container) return;
       const playing = api.getState("playing");
@@ -49031,7 +49124,6 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         progressBar.setAttribute("aria-valuetext", formatTime(currentTime));
       }
       const title = api.getState("title");
-      const poster = api.getState("poster");
       if (titleEl && title) {
         titleEl.textContent = title;
         if (layout === "mini") {
@@ -49044,9 +49136,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           }
         }
       }
-      if (artworkImg && poster) {
-        artworkImg.src = poster;
-      }
+      renderArtwork();
       const volume = api.getState("volume") || 1;
       const muted = api.getState("muted");
       if (volumeFill) {
@@ -49106,9 +49196,6 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           if (payload?.track) {
             if (titleEl) titleEl.textContent = payload.track.title || "-";
             if (artistEl) artistEl.textContent = payload.track.artist || "-";
-            if (artworkImg && payload.track.artwork) {
-              artworkImg.src = payload.track.artwork;
-            }
           }
         });
         const unsubShuffle = api.on("playlist:shuffle", () => {
@@ -49155,6 +49242,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           container.innerHTML = buildMiniLayout();
         }
         artworkImg = container.querySelector(`.${prefix}__artwork img`);
+        artworkPlaceholder = container.querySelector(`.${prefix}__artwork-placeholder`);
         titleEl = container.querySelector(`.${prefix}__title`);
         artistEl = container.querySelector(`.${prefix}__artist`);
         progressFill = container.querySelector(`.${prefix}__progress-fill`);
@@ -59460,7 +59548,7 @@ ${indent}src: ${tsString(config.src)},`;
   }
 
   // demo/demo.ts
-  var VERSION = true ? "1.28.0" : "dev";
+  var VERSION = true ? "1.28.1" : "dev";
   window.SCARLETT_VERSION = VERSION;
   var VIDEO_DURATION_SECONDS = 634;
   var CAPTIONS_VTT_EN = `WEBVTT

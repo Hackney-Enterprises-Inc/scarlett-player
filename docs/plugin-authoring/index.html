@@ -46,7 +46,7 @@
       <a href="../#start">Get started</a>
       <a class="github" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player" target="_blank" rel="noopener">GitHub ↗</a>
     </nav>
-    <span class="version-badge" id="version">v1.28.0</span>
+    <span class="version-badge" id="version">v1.28.1</span>
   </header>
 
   <main id="main" class="docs wrap">
@@ -314,7 +314,7 @@ both orders work; do not try to sequence them.</li>
 <p>See <code>packages/plugins/clips</code> for a full implementation, including the fallback
 presentation it uses when the seam is absent.</p>
 <h3 id="accessibility"><a class="anchor" href="#accessibility">Accessibility</a></h3>
-<p>The built-in controls meet WCAG 2.5.5 - 44x44px minimum touch targets, real ARIA labels, keyboard navigation with a focus trap on menus, and visible focus states. Match that. <code>SettingsMenu</code> is the reference implementation for a popover control.</p>
+<p>The built-in controls meet WCAG 2.5.5 - 44x44px minimum touch targets, real ARIA labels, keyboard navigation with a focus trap on menus, and visible focus states. Match that. <code>SettingsMenu</code> is the reference implementation for a popover control. Inside its <code>role=&quot;menu&quot;</code> panel, each list of exclusive choices is a <code>role=&quot;group&quot;</code> named with <code>aria-label</code>, holding <code>role=&quot;menuitemradio&quot;</code> items that set <code>aria-checked</code> to <code>&quot;true&quot;</code> or <code>&quot;false&quot;</code>, kept in step with the visible checkmark (which is <code>aria-hidden</code>). Items that open another panel or run an action, such as Back or Reset, are plain <code>role=&quot;menuitem&quot;</code> outside those groups, with no <code>aria-checked</code>. Arrow and Tab navigation has to match both item roles, in DOM order. A custom item also has to call <code>preventDefault()</code> on the Enter and Space it handles, so the UI plugin&#39;s document shortcuts leave the key alone: their built-in exemption covers buttons and <code>menuitem</code>, not <code>menuitemradio</code>.</p>
 <h3 id="fullscreen"><a class="anchor" href="#fullscreen">Fullscreen</a></h3>
 <p>A control that offers fullscreen goes through core&#39;s <code>enterFullscreen(api.container)</code>, <code>exitFullscreen(api.container)</code> and <code>isFullscreen(api.container)</code> (runtime exports of <code>@scarlett-player/core</code> since 1.8.0), the way <code>FullscreenButton</code> and the <code>f</code> shortcut do. Do not call <code>requestFullscreen()</code> on the DOM yourself: the helpers carry the iPhone fallback, and the player&#39;s <code>fullscreen</code> state key and <code>fullscreen:change</code> event are driven by the browser&#39;s own events, so they stay correct whichever path was taken. <code>enterFullscreen()</code> rejects where no fullscreen API exists; catch and ignore it as the built-ins do.</p>
 <h2 id="diagnostics-from-a-provider"><a class="anchor" href="#diagnostics-from-a-provider">Diagnostics from a provider</a></h2>
@@ -375,7 +375,7 @@ tokens and viewer identifiers out of the contribution in the first place.</p>
       <a href="https://www.npmjs.com/package/@scarlett-player/core">npm ↗</a>
       <a href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/LICENSE">MIT license</a>
       <a href="../llms.txt" title="The documentation as Markdown, for AI coding agents">llms.txt</a>
-      <a id="release" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/releases/tag/v1.28.0">v1.28.0</a>
+      <a id="release" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/releases/tag/v1.28.1">v1.28.1</a>
     </div>
   </footer>
 </body>

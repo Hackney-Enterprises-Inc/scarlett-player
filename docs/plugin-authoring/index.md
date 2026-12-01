@@ -327,7 +327,7 @@ presentation it uses when the seam is absent.
 
 ### Accessibility
 
-The built-in controls meet WCAG 2.5.5 - 44x44px minimum touch targets, real ARIA labels, keyboard navigation with a focus trap on menus, and visible focus states. Match that. `SettingsMenu` is the reference implementation for a popover control.
+The built-in controls meet WCAG 2.5.5 - 44x44px minimum touch targets, real ARIA labels, keyboard navigation with a focus trap on menus, and visible focus states. Match that. `SettingsMenu` is the reference implementation for a popover control. Inside its `role="menu"` panel, each list of exclusive choices is a `role="group"` named with `aria-label`, holding `role="menuitemradio"` items that set `aria-checked` to `"true"` or `"false"`, kept in step with the visible checkmark (which is `aria-hidden`). Items that open another panel or run an action, such as Back or Reset, are plain `role="menuitem"` outside those groups, with no `aria-checked`. Arrow and Tab navigation has to match both item roles, in DOM order. A custom item also has to call `preventDefault()` on the Enter and Space it handles, so the UI plugin's document shortcuts leave the key alone: their built-in exemption covers buttons and `menuitem`, not `menuitemradio`.
 
 ### Fullscreen
 
