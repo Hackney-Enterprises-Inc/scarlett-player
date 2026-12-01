@@ -137,6 +137,11 @@ function createStyles(prefix: string, theme: AudioUITheme): string {
       opacity: 0.3;
     }
 
+    .${prefix}__artwork img[hidden],
+    .${prefix}__artwork-placeholder[hidden] {
+      display: none;
+    }
+
     .${prefix}__info {
       flex: 1;
       min-width: 0;
@@ -380,6 +385,7 @@ export function createAudioUIPlugin(config?: Partial<AudioUIPluginConfig>): IAud
 
   // UI Elements
   let artworkImg: HTMLImageElement | null = null;
+  let artworkPlaceholder: HTMLElement | null = null;
   let titleEl: HTMLElement | null = null;
   let artistEl: HTMLElement | null = null;
   let progressFill: HTMLElement | null = null;
@@ -467,6 +473,7 @@ export function createAudioUIPlugin(config?: Partial<AudioUIPluginConfig>): IAud
 
     // Cache element references
     artworkImg = container.querySelector(`.${prefix}__artwork img`);
+    artworkPlaceholder = container.querySelector(`.${prefix}__artwork-placeholder`);
     titleEl = container.querySelector(`.${prefix}__title`);
     artistEl = container.querySelector(`.${prefix}__artist`);
     progressFill = container.querySelector(`.${prefix}__progress-fill`);
@@ -492,8 +499,8 @@ export function createAudioUIPlugin(config?: Partial<AudioUIPluginConfig>): IAud
     return `
       ${mergedConfig.showArtwork ? `
         <div class="${prefix}__artwork">
-          <img src="${mergedConfig.defaultArtwork || ''}" alt="Album art" />
-          ${!mergedConfig.defaultArtwork ? `<div class="${prefix}__artwork-placeholder">${ICONS.music}</div>` : ''}
+          <img alt="Album art" hidden />
+          <div class="${prefix}__artwork-placeholder" hidden>${ICONS.music}</div>
         </div>
       ` : ''}
       <div class="${prefix}__info">
@@ -534,7 +541,7 @@ export function createAudioUIPlugin(config?: Partial<AudioUIPluginConfig>): IAud
     return `
       ${mergedConfig.showArtwork ? `
         <div class="${prefix}__artwork">
-          <img src="${mergedConfig.defaultArtwork || ''}" alt="Album art" />
+          <img alt="Album art" hidden />
         </div>
       ` : ''}
       <div class="${prefix}__info">
@@ -562,7 +569,7 @@ export function createAudioUIPlugin(config?: Partial<AudioUIPluginConfig>): IAud
       <button class="${prefix}__btn ${prefix}__btn--primary ${prefix}__btn--play" title="Play" aria-label="Play">${ICONS.play}</button>
       ${mergedConfig.showArtwork ? `
         <div class="${prefix}__artwork">
-          <img src="${mergedConfig.defaultArtwork || ''}" alt="Album art" />
+          <img alt="Album art" hidden />
         </div>
       ` : ''}
       <div class="${prefix}__info">
@@ -720,6 +727,27 @@ export function createAudioUIPlugin(config?: Partial<AudioUIPluginConfig>): IAud
   };
 
   /**
+   * Render the artwork tile of the current layout: the `poster` state, else
+   * `defaultArtwork`, else empty. An empty tile has an image with no source,
+   * hidden, and in the full layout shows the music icon.
+   *
+   * This runs on every tick, so an unchanged source is not written again.
+   */
+  const renderArtwork = (): void => {
+    if (!api || !artworkImg) return;
+
+    const url = api.getState('poster') || mergedConfig.defaultArtwork || '';
+
+    if (!url) {
+      artworkImg.removeAttribute('src');
+    } else if (artworkImg.getAttribute('src') !== url) {
+      artworkImg.setAttribute('src', url);
+    }
+    artworkImg.toggleAttribute('hidden', !url);
+    artworkPlaceholder?.toggleAttribute('hidden', Boolean(url));
+  };
+
+  /**
    * Update UI based on state
    */
   const updateUI = (): void => {
@@ -776,7 +804,6 @@ export function createAudioUIPlugin(config?: Partial<AudioUIPluginConfig>): IAud
 
     // Update title/artist
     const title = api.getState('title');
-    const poster = api.getState('poster');
 
     if (titleEl && title) {
       titleEl.textContent = title;
@@ -794,9 +821,7 @@ export function createAudioUIPlugin(config?: Partial<AudioUIPluginConfig>): IAud
       }
     }
 
-    if (artworkImg && poster) {
-      artworkImg.src = poster;
-    }
+    renderArtwork();
 
     // Update volume
     const volume = api.getState('volume') || 1;
@@ -872,14 +897,13 @@ export function createAudioUIPlugin(config?: Partial<AudioUIPluginConfig>): IAud
         updateUI();
       });
 
-      // Listen for playlist changes
+      // Listen for playlist changes. Artwork is deliberately not read from the
+      // payload: selecting a track writes `poster` first, and queue-only events
+      // name a track whose media is not loaded.
       const unsubPlaylist = api.on('playlist:change' as any, (payload: any) => {
         if (payload?.track) {
           if (titleEl) titleEl.textContent = payload.track.title || '-';
           if (artistEl) artistEl.textContent = payload.track.artist || '-';
-          if (artworkImg && payload.track.artwork) {
-            artworkImg.src = payload.track.artwork;
-          }
         }
       });
 
@@ -947,6 +971,7 @@ export function createAudioUIPlugin(config?: Partial<AudioUIPluginConfig>): IAud
 
       // Re-cache elements and attach listeners
       artworkImg = container.querySelector(`.${prefix}__artwork img`);
+      artworkPlaceholder = container.querySelector(`.${prefix}__artwork-placeholder`);
       titleEl = container.querySelector(`.${prefix}__title`);
       artistEl = container.querySelector(`.${prefix}__artist`);
       progressFill = container.querySelector(`.${prefix}__progress-fill`);
