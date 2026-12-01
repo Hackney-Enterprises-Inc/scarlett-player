@@ -139,8 +139,9 @@ export interface EmbedConfig {
    * The full build bundles the analytics plugin (deprecated in 1.28, removed
    * in 2.0.0); the video and audio builds never carry it, and any host that
    * wants beacons past 2.0.0 loads `embed.addon.analytics` from the same
-   * version. An addon registered after players exist only reaches players
-   * created later, so a late one loses the views in between.
+   * version. In 1.28 Full, existing players use the bundled plugin and still
+   * send beacons; in Video, Audio and Full from 2.0.0, a late addon cannot add
+   * analytics to existing players.
    */
   analytics?: AnalyticsConfig;
   /**
