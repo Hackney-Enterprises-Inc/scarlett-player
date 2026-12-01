@@ -34,7 +34,7 @@ For AI coding agents: [llms.txt](https://scarlettplayer.com/llms.txt) indexes th
 - **Chapters** - Markers on the progress bar, a chapter list, and seek to chapter
 - **Touch Gestures** - Double-tap left or right to seek, keep tapping to go further
 - **Clips** - Two-handle in/out range selection, loop preview, and host submission (callback or built-in POST); the player captures the range, the server renders the clip
-- **Captions** - WebVTT subtitles and closed captions, HLS subtitle extraction, auto-select by language
+- **Captions** - WebVTT subtitles and closed captions, HLS subtitle extraction, auto-select by language, viewer-adjustable caption styling
 - **Watermark** - Anti-piracy text or image overlay with dynamic repositioning
 - **Audio Player** - Compact audio UI with artwork, progress, and media session integration
 - **Modern UI** - Video and audio controls with keyboard shortcuts and theming
@@ -226,12 +226,19 @@ const { player, isReady, currentTime, duration, progress, play, pause, seek } =
      media session, captions, gestures, watermark, share -->
 <script src="https://assets.thestreamplatform.com/scarlett-player/latest/embed.umd.cjs"></script>
 
-<!-- Or pin a version: .../scarlett-player/v1.15.1/embed.umd.cjs -->
+<!-- Or pin a version: .../scarlett-player/v1.28.0/embed.umd.cjs -->
 
 <!-- Optional addons, after the embed and from the same version directory:
-     chapters (data-chapters) and viewer clips (data-clips-*) -->
+     chapters (data-chapters), clips (data-clips-*), analytics (data-analytics-*),
+     playlist (data-playlist), media session (audio title/artist/album/artwork),
+     watermark (create({ watermark })), share (data-share-url) -->
 <script src="https://assets.thestreamplatform.com/scarlett-player/latest/embed.addon.chapters.umd.cjs"></script>
 <script src="https://assets.thestreamplatform.com/scarlett-player/latest/embed.addon.clips.umd.cjs"></script>
+<script src="https://assets.thestreamplatform.com/scarlett-player/latest/embed.addon.analytics.umd.cjs"></script>
+<script src="https://assets.thestreamplatform.com/scarlett-player/latest/embed.addon.playlist.umd.cjs"></script>
+<script src="https://assets.thestreamplatform.com/scarlett-player/latest/embed.addon.media-session.umd.cjs"></script>
+<script src="https://assets.thestreamplatform.com/scarlett-player/latest/embed.addon.watermark.umd.cjs"></script>
+<script src="https://assets.thestreamplatform.com/scarlett-player/latest/embed.addon.share.umd.cjs"></script>
 
 <!-- Video player via data attributes -->
 <div data-scarlett-player
@@ -271,7 +278,7 @@ Lighter builds available: `embed.video.umd.cjs` (video only) and `embed.audio.um
 | `@scarlett-player/analytics` | Analytics - QoE v3, structured error diagnostics, grace-filtered rebuffers, bitrate and engagement metrics, per-view beacon sequence, privacy/context controls, opt-in batching for compatible ingests, and a `getDiagnostics()` snapshot of current metrics |
 | `@scarlett-player/playlist` | Playlist - queue management, shuffle (Fisher-Yates), repeat modes, auto-advance, persistence |
 | `@scarlett-player/media-session` | Media Session - lock screen controls, media keys, album art, seek bar |
-| `@scarlett-player/captions` | Captions - WebVTT subtitles/closed captions, HLS subtitle extraction, auto-select by language |
+| `@scarlett-player/captions` | Captions - WebVTT subtitles/closed captions, HLS subtitle extraction, auto-select by language, viewer-adjustable caption styling |
 | `@scarlett-player/watermark` | Watermark - anti-piracy text/image overlay, configurable position, opacity, dynamic repositioning |
 | `@scarlett-player/share` | Share - native share sheet on mobile, copy link, social targets, embed codes, playback timestamps |
 | `@scarlett-player/chapters` | Chapters - markers on the progress bar, chapter list, seek to chapter, WebVTT chapters track support |
@@ -303,16 +310,26 @@ reported as `reconnecting`/`recovered` beacons; a view not playing for
 new IDs per view without storage. `beforeSend` can alter or drop beacons
 (non-object results other than `null` preserve the original payload), and
 `playerInitTime` supplies optional view-start timing. `pageUrl` contains only
-origin and pathname; `referrerOrigin` is origin-only. The full embed bundle
-supports `data-analytics-anonymous`, `data-analytics-respect-dnt` and
+origin and pathname; `referrerOrigin` is origin-only. The full embed bundle,
+or any embed build with the analytics addon, supports
+`data-analytics-anonymous`, `data-analytics-respect-dnt` and
 `data-analytics-batch`, but none enables analytics without
-`data-analytics-beacon-url`. The Laravel Composer package's default pinned
-**1.19.1** embed bundle does not have these newer attributes; repin that bundle
-separately before using them. Batching defaults **off** (one POST per beacon).
-Opting in sends `{ batch: 1, sentAt, events }` and requires a compatible custom
-ingest: **Laravel v0.3.0 rejects batches (422)**. See the
+`data-analytics-beacon-url`. In 1.28 the analytics plugin is still bundled in
+the Full build; in 2.0.0 it moves to `embed.addon.analytics`, so a full-build
+page that wants beacons keeps them by loading the addon beside the embed. The
+analytics addon also works beside the Video and Audio builds, which do not
+bundle it today. The Laravel Composer package's default pinned **1.19.1**
+embed bundle does not have these newer attributes; repin that bundle separately
+before using them. Batching defaults **off** (one POST per beacon). Opting in
+sends `{ batch: 1, sentAt, events }` and requires a compatible custom ingest:
+**Laravel v0.3.0 rejects batches (422)**. See the
 [analytics README](./packages/plugins/analytics/README.md) for the full wire
 contract and [embed README](./packages/embed/README.md) for bundle attributes.
+Load `embed.addon.analytics` before any player on the page is created. What a
+late addon costs depends on the build. In the 1.28 Full build, players created
+before it use the bundled analytics and still send beacons. In a build that
+needs the addon (Video and Audio, and Full from 2.0.0), those players never
+send any.
 
 On hls.js HLS, the core `media:segment` event reports measured fragment
 `durationMs`, `bytes`, `ok` and `kind`; analytics includes interval segment
@@ -480,7 +497,7 @@ WHEP Monitor panel and in the package README) and join
 
 ### Versioning
 
-Uses [Changesets](https://github.com/changesets/changesets) with fixed versioning - all 19 packages share the same version number.
+Uses [Changesets](https://github.com/changesets/changesets) with fixed versioning - all 19 packages share the same version number. Releases are automated on merge to `main`; see [Releasing](docs/contributing.md#releasing).
 
 ```bash
 pnpm changeset        # Create a changeset for your changes
