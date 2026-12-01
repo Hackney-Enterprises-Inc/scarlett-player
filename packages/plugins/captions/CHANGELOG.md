@@ -1,5 +1,11 @@
 # @scarlett-player/captions
 
+## 1.28.0
+
+### Minor Changes
+
+- [#146](https://github.com/Hackney-Enterprises-Inc/scarlett-player/pull/146) [`ce35f99`](https://github.com/Hackney-Enterprises-Inc/scarlett-player/commit/ce35f993de840f3523b3437ebea102a460eb5f86) Thanks [@alexhackney](https://github.com/alexhackney)! - Viewers can now style caption text (size, colour, background, edge and font) from the settings menu under Captions > Style, with their choice saved per site; set the defaults with the captions plugin's `style` option or the embed's `data-captions-*` style attributes.
+
 ## 1.27.1
 
 ## 1.27.0

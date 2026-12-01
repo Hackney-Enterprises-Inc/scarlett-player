@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.28.0
+
+### Minor Changes
+
+- [#146](https://github.com/Hackney-Enterprises-Inc/scarlett-player/pull/146) [`ce35f99`](https://github.com/Hackney-Enterprises-Inc/scarlett-player/commit/ce35f993de840f3523b3437ebea102a460eb5f86) Thanks [@alexhackney](https://github.com/alexhackney)! - Five new CDN addons ship beside the existing chapters and clips addons:
+  analytics, playlist, media-session, watermark and share. Every bundled copy
+  stays in the 1.28 builds. The deprecated ones (analytics, playlist, media
+  session, watermark and share in Full; watermark and share in Video) log a
+  one-time deprecation notice when a page relies on them (media session on a titled video player logs none), and a loaded addon
+  replaces the bundled creator. The Audio build's playlist and media session are
+  not deprecated and their addons are refused there. The `use()` API
+  accepts their names (analytics, playlist, mediaSession, watermark, share),
+  the builds keep everything they carry today, and the embed README's Addons
+  section now lists seven addons with a Builds column, a migration table, and an
+  analytics load-order warning. Removal of the bundled copies is a later 2.0
+  release (not scheduled).
+
+- [#146](https://github.com/Hackney-Enterprises-Inc/scarlett-player/pull/146) [`ce35f99`](https://github.com/Hackney-Enterprises-Inc/scarlett-player/commit/ce35f993de840f3523b3437ebea102a460eb5f86) Thanks [@alexhackney](https://github.com/alexhackney)! - Viewers can now style caption text (size, colour, background, edge and font) from the settings menu under Captions > Style, with their choice saved per site; set the defaults with the captions plugin's `style` option or the embed's `data-captions-*` style attributes.
+
+### Patch Changes
+
+- [#146](https://github.com/Hackney-Enterprises-Inc/scarlett-player/pull/146) [`ce35f99`](https://github.com/Hackney-Enterprises-Inc/scarlett-player/commit/ce35f993de840f3523b3437ebea102a460eb5f86) Thanks [@alexhackney](https://github.com/alexhackney)! - - The missing-playlist warning says only the first item plays only when it does, not when a different `data-src` is set.
+  - `iframe.html` loads the share addon itself when `share-url` is set; if it cannot, the player is still created.
+  - With no `data-src`, or one matching the first playlist item, the playlist starts on that item, so Next goes to the second.
+  - The lock screen shows the configured title, artist, album and artwork, including for audio files such as `.mp3` that used to show the filename.
+  - Playlist item artwork (or its poster) now stays with the track after Next and Previous.
+  - The README now says the watermark addon works with the audio build too.
+
+- [#146](https://github.com/Hackney-Enterprises-Inc/scarlett-player/pull/146) [`ce35f99`](https://github.com/Hackney-Enterprises-Inc/scarlett-player/commit/ce35f993de840f3523b3437ebea102a460eb5f86) Thanks [@alexhackney](https://github.com/alexhackney)! - A `data-src` that differs from the first playlist item no longer shows that item's poster, a first item's `artwork` is now its initial poster, and an addon loaded before the embed now logs which embed files to load first.
+
+- Updated dependencies []:
+  - @scarlett-player/core@1.28.0
+
 ## 1.27.1
 
 ### Patch Changes

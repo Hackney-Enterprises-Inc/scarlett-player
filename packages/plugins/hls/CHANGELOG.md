@@ -1,5 +1,11 @@
 # @scarlett-player/hls
 
+## 1.28.0
+
+### Minor Changes
+
+- [#146](https://github.com/Hackney-Enterprises-Inc/scarlett-player/pull/146) [`ce35f99`](https://github.com/Hackney-Enterprises-Inc/scarlett-player/commit/ce35f993de840f3523b3437ebea102a460eb5f86) Thanks [@alexhackney](https://github.com/alexhackney)! - On iOS and other native-HLS browsers, `autoStartLoad: false` now loads nothing until the viewer presses Play, an optional `nativePauseReleaseMs` stops a paused live stream from downloading, and a stalled native live stream is nudged to the live edge after 4 seconds; pausing no longer resets stall detection.
+
 ## 1.27.1
 
 ### Patch Changes

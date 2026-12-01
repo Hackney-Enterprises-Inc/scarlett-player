@@ -1,5 +1,7 @@
 # @scarlett-player/airplay
 
+## 1.28.0
+
 ## 1.27.1
 
 ## 1.27.0
