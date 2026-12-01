@@ -46,7 +46,7 @@
       <a href="../#start">Get started</a>
       <a class="github" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player" target="_blank" rel="noopener">GitHub ↗</a>
     </nav>
-    <span class="version-badge" id="version">v1.27.1</span>
+    <span class="version-badge" id="version">v1.28.0</span>
   </header>
 
   <main id="main" class="docs wrap">
@@ -414,6 +414,10 @@ compiles for a consumer, not merely exists</li>
 <li><code>pnpm run typecheck</code></li>
 <li><code>pnpm run test</code></li>
 </ol>
+<p>On pull requests only, one more cheap step runs after the documentation build
+check: <code>node scripts/release-notify.mjs --dry-run</code>. It builds the release Slack
+message from the current CHANGELOGs and prints it without sending anything, so a
+CHANGELOG format change shows up before a release rather than during one.</p>
 <p>On a push to <code>main</code> — not on pull requests — CI then installs Chromium and
 ffmpeg, generates the HLS fixture with <code>node scripts/hls-fixture.mjs</code>, and runs
 <code>node scripts/verify-browser.mjs</code> against a freshly built demo bundle, which it
@@ -441,6 +445,39 @@ nothing and only rebuilds the demo. Versions are never bumped by hand.</p>
 Actions &gt; Release &gt; Run workflow on <code>main</code>. Packages already on npm are
 skipped. Do not use &quot;Re-run jobs&quot; on the failed run: it would version the old
 merge commit again and stop when <code>main</code> already has the release commit.</p>
+<p>Once a release is fully out (npm, demo, tag, GitHub release and CDN), the
+<code>notify</code> job posts one Slack message with the version, the changelog entries
+(de-duplicated across packages) and links to the release, the run, npm and the
+CDN. It is skipped on ordinary merges and on any failed release. It needs the
+repository secret <code>SLACK_RELEASE_WEBHOOK_URL</code>, an incoming-webhook URL that fixes
+the channel; keep it in Doppler and let the Doppler sync mirror it, like the
+<code>B2_*</code> values. Without the secret the job logs a warning and stays green. For
+the first release, point the webhook at a private test channel and re-point it
+afterwards.</p>
+<p>To preview the message without sending it:
+<code>node scripts/release-notify.mjs --dry-run --version &lt;version&gt;</code>. It never reads
+the secret and makes no network call.</p>
+<p>A message goes out once per release: after Slack accepts it, the script appends
+an invisible <code>&lt;!-- slack-notified --&gt;</code> marker to the GitHub release body, and a
+re-run sees it and stops. If the notify job fails, retry it with &quot;Re-run failed
+jobs&quot;, not Run workflow (the tag exists, so Run workflow would skip it). If a
+failure says the message WAS sent but marking failed, do not re-run; it would
+post a duplicate. If you finish a failed CDN upload by hand with
+<code>doppler run -- ./scripts/upload-cdn.sh</code>, no notification goes out.</p>
+<p>A network error from the script says the message MAY have been sent. Check the
+Slack channel before re-running the job; a re-run posts a duplicate if the first
+post arrived. A non-2xx response from Slack means it was not sent.</p>
+<p>If npm published but the demo step failed, the tag exists and the release job
+fails, so <code>notify</code> (and <code>cdn</code>) are skipped, and a rerun finds the tag and skips
+them again. No Slack message is ever sent for that release. Recover by hand:
+finish the CDN upload with <code>doppler run -- ./scripts/upload-cdn.sh</code>, then
+preview with <code>node scripts/release-notify.mjs --dry-run --version &lt;version&gt;</code>
+and post the message to the channel manually.</p>
+<p>The CI dry-run step fails if a version&#39;s changelog section has entries the
+parser cannot read, which means the changelog format changed and
+<code>scripts/release-notify/summary.mjs</code> needs updating.</p>
+<p>For the changeset and version flow see the &quot;Versioning&quot; section of the root
+<code>README.md</code>.</p>
 <p>Never commit <code>demo/demo.bundle.js</code> or <code>docs/demo/demo.bundle.js</code>. The release
 workflow rebuilds and commits both on every push to <code>main</code>, so a bundle
 committed from a branch only produces binary merge conflicts with that commit.
@@ -622,7 +659,7 @@ source</li>
       <a href="https://www.npmjs.com/package/@scarlett-player/core">npm ↗</a>
       <a href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/LICENSE">MIT license</a>
       <a href="../llms.txt" title="The documentation as Markdown, for AI coding agents">llms.txt</a>
-      <a id="release" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/releases/tag/v1.27.1">v1.27.1</a>
+      <a id="release" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/releases/tag/v1.28.0">v1.28.0</a>
     </div>
   </footer>
 </body>

@@ -46,7 +46,7 @@
       <a href="../#start">Get started</a>
       <a class="github" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player" target="_blank" rel="noopener">GitHub ↗</a>
     </nav>
-    <span class="version-badge" id="version">v1.27.1</span>
+    <span class="version-badge" id="version">v1.28.0</span>
   </header>
 
   <main id="main" class="docs wrap">
@@ -832,6 +832,29 @@ detection, survives <code>cancelReconnect(true)</code> after a &quot;successful&
 resets only on real playback progress. At the ceiling the same
 <code>emitReconnectExhausted()</code> path runs with <code>detail.stalled: true</code>. Hidden,
 offline and paused time is not counted.</li>
+<li>The stall watchdog sums eligible check gaps without progress and arms at a
+source&#39;s first <code>playing</code>. It is not stopped by <code>playing: false</code>: a pause
+freezes the clock (nothing added, nothing reset), so a pause/play during a
+stall keeps detection running, and a resumed but buffering element counts. A
+finished seek re-bases the position, so its jump is not progress. A native
+live stream ticks at 1 s: at <code>liveStallNudgeMs</code> (4000) of stalled time
+<code>nudgeNativeLiveStall()</code> seeks to the sync position, reusing the clamp of
+<code>rejoinNativeLiveEdge()</code>, once per episode (and arms the ceiling), and at 15 s
+the stall hands off to <code>maybeScheduleReconnect()</code>. Suspension tolerance is
+<code>max(2 x tick, 10 s)</code>, for the check and for the ceiling timer.</li>
+<li>Native load has an attach half (<code>attachNative()</code>: element handlers and
+media-type evidence) and a fetch half (<code>fetchNative()</code>: <code>src</code>, the
+<code>loadTimeoutMs</code> watchdog, <code>loadedmetadata</code>). <code>loadNative()</code> runs both.
+With <code>autoStartLoad: false</code> the native branches of <code>loadSource()</code> and
+<code>switchToNative()</code> run only the attach half (<code>deferNativeLoad()</code>) and wait for
+play intent: <code>armPlayIntent()</code> puts an own-property wrapper on the element&#39;s
+<code>play</code> that starts the fetch synchronously, then calls the original <code>play</code>, and
+removes itself (and is removed by <code>teardownPipeline()</code>). <code>nativePauseReleaseMs</code>
+releases a paused native live source the same way (<code>releaseNativeSource()</code>:
+handlers off, <code>src</code> removed, <code>load()</code>), and the next play resumes it as a
+provider reload that rejoins the live edge. <code>attemptReconnect()</code> on a paused,
+deferred or released native source loads nothing and ends the cycle with
+<code>error:recovered</code>.</li>
 </ul>
 <p>For a scheduled reconnect cycle, the ordering a UI can rely on is one or more
 <code>error:reconnecting</code>, then
@@ -1030,7 +1053,7 @@ with <code>PIPELINE_ERROR_DECODE</code> a few seconds into part-driven playback.
       <a href="https://www.npmjs.com/package/@scarlett-player/core">npm ↗</a>
       <a href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/LICENSE">MIT license</a>
       <a href="../llms.txt" title="The documentation as Markdown, for AI coding agents">llms.txt</a>
-      <a id="release" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/releases/tag/v1.27.1">v1.27.1</a>
+      <a id="release" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/releases/tag/v1.28.0">v1.28.0</a>
     </div>
   </footer>
 </body>

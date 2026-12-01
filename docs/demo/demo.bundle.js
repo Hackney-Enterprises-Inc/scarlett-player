@@ -40006,12 +40006,70 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
   });
 
   // packages/plugins/ui/src/controls/SettingsMenu.ts
-  var SPEED_SHOW_DVR_WINDOW, SPEED_HIDE_DVR_WINDOW, SPEED_OPTIONS, SettingsMenu;
+  function parentOf(panel) {
+    if (panel === "caption-style") return "captions";
+    if (panel.startsWith("caption-style:")) return "caption-style";
+    return "main";
+  }
+  var CAPTION_COLOR_OPTIONS, CAPTION_STYLE_FIELDS, SPEED_SHOW_DVR_WINDOW, SPEED_HIDE_DVR_WINDOW, SPEED_OPTIONS, SettingsMenu;
   var init_SettingsMenu = __esm({
     "packages/plugins/ui/src/controls/SettingsMenu.ts"() {
       "use strict";
       init_icons();
       init_utils();
+      CAPTION_COLOR_OPTIONS = [
+        { label: "White", value: "white" },
+        { label: "Yellow", value: "yellow" },
+        { label: "Green", value: "green" },
+        { label: "Cyan", value: "cyan" },
+        { label: "Blue", value: "blue" },
+        { label: "Magenta", value: "magenta" },
+        { label: "Red", value: "red" },
+        { label: "Black", value: "black" }
+      ];
+      CAPTION_STYLE_FIELDS = [
+        {
+          panel: "caption-style:size",
+          field: "fontSize",
+          label: "Text size",
+          options: [50, 75, 100, 150, 200].map((value) => ({ label: `${value}%`, value }))
+        },
+        { panel: "caption-style:color", field: "color", label: "Text color", options: CAPTION_COLOR_OPTIONS },
+        {
+          panel: "caption-style:bg-color",
+          field: "backgroundColor",
+          label: "Background color",
+          options: CAPTION_COLOR_OPTIONS
+        },
+        {
+          panel: "caption-style:bg-opacity",
+          field: "backgroundOpacity",
+          label: "Background opacity",
+          options: [0, 0.25, 0.5, 0.75, 1].map((value) => ({ label: `${value * 100}%`, value }))
+        },
+        {
+          panel: "caption-style:edge",
+          field: "edgeStyle",
+          label: "Edge style",
+          options: [
+            { label: "None", value: "none" },
+            { label: "Drop shadow", value: "drop-shadow" },
+            { label: "Raised", value: "raised" },
+            { label: "Depressed", value: "depressed" },
+            { label: "Outline", value: "outline" }
+          ]
+        },
+        {
+          panel: "caption-style:font",
+          field: "fontFamily",
+          label: "Font",
+          options: [
+            { label: "Sans-serif", value: "sans-serif" },
+            { label: "Serif", value: "serif" },
+            { label: "Monospace", value: "monospace" }
+          ]
+        }
+      ];
       SPEED_SHOW_DVR_WINDOW = 90;
       SPEED_HIDE_DVR_WINDOW = 60;
       SPEED_OPTIONS = [
@@ -40032,6 +40090,11 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           this.currentPanel = "main";
           this.lastQualitiesJson = "";
           this.lastSpeedAvailable = true;
+          /**
+           * The caption style the open caption-style panel was rendered from, so
+           * {@link SettingsMenu.update} re-renders only when it changed.
+           */
+          this.lastCaptionStyleJson = "";
           /** Rate taken away while Speed was withdrawn, and the source it belonged to. */
           this.withdrawnRate = null;
           /**
@@ -40065,7 +40128,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
               e.preventDefault();
               e.stopPropagation();
               if (this.currentPanel !== "main") {
-                this.showPanel("main");
+                this.showPanel(parentOf(this.currentPanel));
               } else {
                 this.close();
               }
@@ -40134,8 +40197,61 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
               this.updateCaptionsActiveStates();
             } else if (this.currentPanel === "audio") {
               this.updateAudioActiveStates();
+            } else if (this.currentPanel.startsWith("caption-style")) {
+              this.updateCaptionStylePanel();
             }
           }
+        }
+        /**
+         * Keep an open caption-style panel in step with the captions plugin.
+         *
+         * The style screens hang off Captions, so they go when the tracks do (or the
+         * style API does): the menu falls back to the main panel. Otherwise the panel
+         * is rebuilt only when the style changed since it was rendered, because
+         * {@link SettingsMenu.update} runs on every state change and a rebuild on
+         * each one would keep taking focus and hover away from the viewer. Focus is
+         * put back on the same position after a rebuild.
+         */
+        updateCaptionStylePanel() {
+          const textTracks = this.api.getState("textTracks") || [];
+          if (textTracks.length === 0 || !this.getCaptionStyleApi()) {
+            this.showPanel("main");
+            return;
+          }
+          if (this.captionStyleJson() === this.lastCaptionStyleJson) return;
+          const focusedIndex = this.getFocusableItems().indexOf(document.activeElement);
+          this.renderPanel(this.currentPanel);
+          if (focusedIndex !== -1) {
+            this.getFocusableItems()[focusedIndex]?.focus();
+          }
+        }
+        /**
+         * The captions plugin's style methods, when the installed captions plugin
+         * has them.
+         *
+         * Matched by shape, like the cast plugins in CastButton, so there is no
+         * dependency on `@scarlett-player/captions`. A captions plugin from before
+         * caption styling (or none at all) gives null, and the menu then shows no
+         * Style row.
+         *
+         * @returns The style API, or null when it is not available
+         */
+        getCaptionStyleApi() {
+          const plugin = this.api.getPlugin("captions");
+          if (!plugin || typeof plugin.getCaptionStyle !== "function" || typeof plugin.getCaptionStyleOverrides !== "function" || typeof plugin.setCaptionStyle !== "function" || typeof plugin.resetCaptionStyle !== "function") {
+            return null;
+          }
+          return plugin;
+        }
+        /**
+         * A signature of the current caption style (effective and viewer layers).
+         *
+         * @returns JSON text, empty when there is no style API
+         */
+        captionStyleJson() {
+          const styleApi = this.getCaptionStyleApi();
+          if (!styleApi) return "";
+          return JSON.stringify([styleApi.getCaptionStyle(), styleApi.getCaptionStyleOverrides()]);
         }
         /**
          * Whether the Speed control is offered for the current stream. The single
@@ -40256,6 +40372,15 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         }
         showPanel(panel) {
           this.currentPanel = panel;
+          this.renderPanel(panel);
+          this.focusFirstItem();
+        }
+        /**
+         * Render a panel's rows into the menu, without moving focus.
+         *
+         * @param panel - Panel to render
+         */
+        renderPanel(panel) {
           switch (panel) {
             case "main":
               this.renderMainPanel();
@@ -40272,8 +40397,13 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
             case "audio":
               this.renderAudioPanel();
               break;
+            case "caption-style":
+              this.renderCaptionStylePanel();
+              break;
+            default:
+              this.renderCaptionStyleOptionPanel(panel);
+              break;
           }
-          this.focusFirstItem();
         }
         renderMainPanel() {
           this.panel.innerHTML = "";
@@ -40410,6 +40540,88 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
             });
             this.panel.appendChild(item);
           }
+          const styleApi = this.getCaptionStyleApi();
+          if (styleApi) {
+            const hasOverrides = Object.keys(styleApi.getCaptionStyleOverrides()).length > 0;
+            const styleRow = this.createMainRow(
+              "Style",
+              hasOverrides ? "Custom" : "Default",
+              () => this.showPanel("caption-style")
+            );
+            this.panel.appendChild(styleRow);
+          }
+        }
+        /**
+         * Render the caption style screen: one row per style field showing the value
+         * in effect (the viewer's choice, else the integrator's default, else
+         * "Default"), then a Reset item that drops every viewer choice.
+         */
+        renderCaptionStylePanel() {
+          this.panel.innerHTML = "";
+          this.panel.className = "sp-settings-panel sp-settings-panel--open sp-settings-panel--sub";
+          this.panel.appendChild(this.createSubHeader("Caption style", "captions"));
+          const styleApi = this.getCaptionStyleApi();
+          this.lastCaptionStyleJson = this.captionStyleJson();
+          if (!styleApi) return;
+          const effective = styleApi.getCaptionStyle();
+          for (const def of CAPTION_STYLE_FIELDS) {
+            const value = effective[def.field];
+            const valueLabel = value === void 0 ? "Default" : def.options.find((opt) => opt.value === value)?.label ?? String(value);
+            this.panel.appendChild(this.createMainRow(def.label, valueLabel, () => this.showPanel(def.panel)));
+          }
+          const resetItem = this.createMenuItem("Reset", "reset", false);
+          resetItem.addEventListener("click", (e) => {
+            e.preventDefault();
+            this.getCaptionStyleApi()?.resetCaptionStyle();
+            this.showPanel("caption-style");
+          });
+          this.panel.appendChild(resetItem);
+        }
+        /**
+         * Render the option list for one caption style field: "Default" plus the
+         * field's options. The checkmark follows the viewer's own choice, so
+         * "Default" is checked while the viewer has not set the field, even when an
+         * integrator default is in effect.
+         *
+         * @param panel - The option panel to render
+         */
+        renderCaptionStyleOptionPanel(panel) {
+          this.panel.innerHTML = "";
+          this.panel.className = "sp-settings-panel sp-settings-panel--open sp-settings-panel--sub";
+          const def = CAPTION_STYLE_FIELDS.find((d) => d.panel === panel);
+          if (!def) return;
+          this.panel.appendChild(this.createSubHeader(def.label, "caption-style"));
+          const styleApi = this.getCaptionStyleApi();
+          this.lastCaptionStyleJson = this.captionStyleJson();
+          if (!styleApi) return;
+          const override = styleApi.getCaptionStyleOverrides()[def.field];
+          const defaultItem = this.createMenuItem("Default", "default", override === void 0);
+          defaultItem.addEventListener("click", (e) => {
+            e.preventDefault();
+            this.selectCaptionStyle(def.field, null);
+          });
+          this.panel.appendChild(defaultItem);
+          for (const opt of def.options) {
+            const item = this.createMenuItem(opt.label, String(opt.value), opt.value === override);
+            item.addEventListener("click", (e) => {
+              e.preventDefault();
+              this.selectCaptionStyle(def.field, opt.value);
+            });
+            this.panel.appendChild(item);
+          }
+        }
+        /**
+         * Apply one caption style choice and return to the caption style screen.
+         *
+         * Unlike the other pickers this does not close the menu: a viewer setting up
+         * captions usually changes several fields in a row.
+         *
+         * @param field - Style field to change
+         * @param value - New value, or null to clear the viewer's choice
+         */
+        selectCaptionStyle(field, value) {
+          this.getCaptionStyleApi()?.setCaptionStyle({ [field]: value });
+          this.showPanel("caption-style");
         }
         renderAudioPanel() {
           this.panel.innerHTML = "";
@@ -40454,7 +40666,14 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
             item.classList.toggle("sp-settings-panel__item--active", id === activeId);
           });
         }
-        createSubHeader(title) {
+        /**
+         * Build a sub-panel's header, which doubles as its back control.
+         *
+         * @param title - Header text
+         * @param back - Panel the header returns to
+         * @returns The header element
+         */
+        createSubHeader(title, back = "main") {
           const header = createElement("div", { className: "sp-settings-panel__header" });
           header.setAttribute("role", "menuitem");
           header.setAttribute("tabindex", "0");
@@ -40466,12 +40685,12 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           header.appendChild(label);
           header.addEventListener("click", (e) => {
             e.preventDefault();
-            this.showPanel("main");
+            this.showPanel(back);
           });
           header.addEventListener("keydown", (e) => {
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
-              this.showPanel("main");
+              this.showPanel(back);
             }
           });
           return header;
@@ -43147,6 +43366,9 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
     "manifestLoadTimeOut",
     "manifestParsingError"
   ];
+  var SUSPEND_GAP_FLOOR_MS = 1e4;
+  var NATIVE_LIVE_TICK_MS = 1e3;
+  var DEFAULT_LIVE_STALL_NUDGE_MS = 4e3;
   var LOAD_TIMEOUT_MESSAGE = "Video took too long to load (network timeout)";
   function buildLoadTimeoutError(attempts) {
     return {
@@ -43213,13 +43435,28 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
     let isReconnecting = false;
     let isLiveClassified = false;
     let stallWatchdogTimer = null;
-    let lastStallCheckTime = 0;
     let lastStallCheckPosition = 0;
     let stallCeilingTimer = null;
     let stallStartedAt = 0;
     let seekingSince = 0;
     let lastCheckRanAt = 0;
+    let lastCheckPausedClock = 0;
     let stallCheckIntervalMs = 15e3;
+    let stalledMs = 0;
+    let stallCountable = false;
+    let nudgedThisStall = false;
+    let providerSeekActive = false;
+    let seekedSinceCheck = false;
+    let stallSeekedCleanup = null;
+    let pausedTotalMs = 0;
+    let pausedSince = 0;
+    let playIntentSeen = false;
+    let stallStartedPausedClock = 0;
+    let stallStartedPosition = 0;
+    let stallCeilingRebaseCleanup = null;
+    let nativePhase = "none";
+    let removePlayHook = null;
+    let pauseReleaseTimer = null;
     let reloadErrorReported = false;
     const readLiveMetrics = () => {
       const metrics = hls && !isNative ? computeLiveMetrics({
@@ -43263,6 +43500,30 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       }
       return Math.max(0, Math.min(time, video.duration || 0));
     };
+    const nativeLiveRejoinTarget = (media, metrics) => {
+      const syncPosition = computeLiveSyncPosition(
+        metrics,
+        metrics.targetLatency ?? DEFAULT_TARGET_LATENCY
+      );
+      if (syncPosition === void 0 || !media.seekable?.length) return void 0;
+      const start = media.seekable.start(media.seekable.length - 1);
+      return Math.max(start, safeSeekTarget(syncPosition));
+    };
+    const nudgeNativeLiveStall = () => {
+      if (!video || !isNative || !api?.getState("live")) return false;
+      const metrics = readLiveMetrics();
+      if (!metrics) return false;
+      const target = nativeLiveRejoinTarget(video, metrics);
+      if (target === void 0 || target - video.currentTime <= 1) return false;
+      api.logger.info("Native live stall: nudging to the live edge", {
+        from: Math.round(video.currentTime),
+        to: Math.round(target)
+      });
+      providerSeekActive = true;
+      lastStallCheckPosition = target;
+      video.currentTime = target;
+      return true;
+    };
     const rejoinNativeLiveEdge = () => {
       if (!video || !isNative || !api?.getState("live")) return;
       const media = video;
@@ -43280,13 +43541,9 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         if (!metrics) return;
         remove();
         if (metrics.atEdge) return;
-        const syncPosition = computeLiveSyncPosition(
-          metrics,
-          metrics.targetLatency ?? DEFAULT_TARGET_LATENCY
-        );
-        if (syncPosition === void 0) return;
-        const start = media.seekable.start(media.seekable.length - 1);
-        media.currentTime = Math.max(start, safeSeekTarget(syncPosition));
+        const target = nativeLiveRejoinTarget(media, metrics);
+        if (target === void 0) return;
+        media.currentTime = target;
       };
       for (const event of events) media.addEventListener(event, rejoin);
       media.addEventListener("seeking", remove);
@@ -43328,10 +43585,9 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         clearTimeout(retryTimeout);
         retryTimeout = null;
       }
-      if (stallWatchdogTimer) {
-        clearTimeout(stallWatchdogTimer);
-        stallWatchdogTimer = null;
-      }
+      stopStallWatchdog();
+      clearPauseReleaseTimer();
+      removePlayHook?.();
       if (hls) {
         hls.destroy();
         hls = null;
@@ -43347,6 +43603,8 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       errorCount = 0;
       errorWindowStart = 0;
       reloadErrorReported = false;
+      nativePhase = "none";
+      stallCountable = false;
       lastLevelDetails = null;
       lastLiveMetrics = null;
       lastKnownTargetLatency = null;
@@ -43707,15 +43965,17 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       }
     };
     const loadNative = async (src, initial = false, reload) => {
-      const session = loadSession;
+      return fetchNative(src, initial, attachNative(src, reload));
+    };
+    const attachNative = (src, reload) => {
       const videoEl = getOrCreateVideo();
       isNative = true;
-      let reloadInFlight = reload !== void 0;
+      const attachment = { videoEl, reloadInFlight: reload !== void 0 };
       if (api) {
         cleanupVideoEvents = setupVideoEventHandlers(videoEl, api, readLiveMetrics, playbackGate, {
           native: true,
           reload: () => {
-            if (!reload || !reloadInFlight) return null;
+            if (!reload || !attachment.reloadInFlight) return null;
             const report = !reloadErrorReported;
             reloadErrorReported = true;
             return { phase: reload.phase, attempt: reload.attempt, report };
@@ -43724,13 +43984,20 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       }
       mediaTypeClassifier?.beginSource(src);
       mediaTypeClassifier?.attach(videoEl);
+      return attachment;
+    };
+    const fetchNative = (src, initial, attachment, playAfterRetry = false) => {
+      const session = loadSession;
+      const { videoEl } = attachment;
+      nativePhase = "loading";
       return new Promise((resolve2, reject) => {
+        let retried = false;
         let watchdog = null;
         let settled = false;
         let last_error = null;
         const settle = () => {
           settled = true;
-          reloadInFlight = false;
+          attachment.reloadInFlight = false;
           if (abortPendingLoad2 === abort) {
             abortPendingLoad2 = null;
           }
@@ -43755,6 +44022,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
             return;
           }
           settle();
+          nativePhase = "loaded";
           hasPlayedContent = true;
           reloadErrorReported = false;
           if (initial) {
@@ -43784,6 +44052,10 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           };
           api?.setState("source", { src, type: "application/x-mpegURL" });
           api?.emit("media:loaded", { src, type: "application/x-mpegURL" });
+          if (retried && playAfterRetry) {
+            if (api?.getState("paused") !== true) void videoEl.play().catch(() => {
+            });
+          }
           resolve2();
         };
         const onError = () => {
@@ -43825,6 +44097,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           retryTimeout = setTimeout(() => {
             retryTimeout = null;
             if (settled || session !== loadSession) return;
+            retried = true;
             videoEl.src = src;
             videoEl.load();
           }, delay);
@@ -44006,7 +44279,44 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
       return true;
     };
+    const syncPaused = (paused) => {
+      const isPaused = paused ?? api?.getState("paused") === true;
+      const now2 = Date.now();
+      if (isPaused && pausedSince === 0) {
+        pausedSince = now2;
+      } else if (!isPaused && pausedSince !== 0) {
+        pausedTotalMs += now2 - pausedSince;
+        pausedSince = 0;
+      }
+    };
+    const pausedClock = () => {
+      syncPaused();
+      return pausedTotalMs + (pausedSince !== 0 ? Date.now() - pausedSince : 0);
+    };
+    const armStallCeiling = () => {
+      const ceilingMs = mergedConfig.stallTimeoutMs ?? 0;
+      if (ceilingMs <= 0 || stallStartedAt !== 0) return;
+      stallStartedAt = Date.now();
+      stallStartedPausedClock = pausedClock();
+      stallStartedPosition = video?.currentTime ?? 0;
+      stallCeilingTimer = setTimeout(onStallCeiling, ceilingMs);
+      stallCeilingRebaseCleanup?.();
+      const media = video;
+      if (media) {
+        const rebase = () => {
+          stallStartedPosition = media.currentTime;
+        };
+        media.addEventListener("seeked", rebase);
+        media.addEventListener("loadedmetadata", rebase);
+        stallCeilingRebaseCleanup = () => {
+          media.removeEventListener("seeked", rebase);
+          media.removeEventListener("loadedmetadata", rebase);
+        };
+      }
+    };
     const clearStallCeiling = () => {
+      stallCeilingRebaseCleanup?.();
+      stallCeilingRebaseCleanup = null;
       if (stallCeilingTimer) {
         clearTimeout(stallCeilingTimer);
         stallCeilingTimer = null;
@@ -44016,17 +44326,35 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
     const onStallCeiling = () => {
       stallCeilingTimer = null;
       if (!api || stallStartedAt === 0) return;
-      if (api.getState("paused") || !stallCheckable()) {
-        stallStartedAt = 0;
+      const ceilingMs = mergedConfig.stallTimeoutMs ?? 0;
+      if (api.getState("paused")) {
+        const unpaused = Date.now() - stallStartedAt - (pausedClock() - stallStartedPausedClock);
+        const remaining = Math.max(1e3, ceilingMs - unpaused);
+        stallCeilingTimer = setTimeout(onStallCeiling, remaining);
         return;
       }
-      const elapsed = Date.now() - stallStartedAt;
-      const ceilingMs = mergedConfig.stallTimeoutMs ?? 0;
-      if (elapsed - ceilingMs > 2 * stallCheckIntervalMs) {
+      if (!stallCheckable()) {
+        clearStallCeiling();
+        return;
+      }
+      if (video && !api.getState("seeking") && video.currentTime - stallStartedPosition > 0.5) {
+        api.logger.info("Stall ceiling found playback advancing; the stall is over");
+        clearStallCeiling();
+        if (stallCountable && !isReconnecting && !reconnectTimer) startStallWatchdog();
+        return;
+      }
+      const elapsed = Date.now() - stallStartedAt - (pausedClock() - stallStartedPausedClock);
+      if (elapsed < ceilingMs) {
+        stallCeilingTimer = setTimeout(onStallCeiling, ceilingMs - elapsed);
+        return;
+      }
+      if (elapsed - ceilingMs > Math.max(2 * stallCheckIntervalMs, SUSPEND_GAP_FLOOR_MS)) {
         api.logger.info("Stall ceiling ran late; page was suspended, restarting the clock", {
           elapsedMs: Math.round(elapsed)
         });
         stallStartedAt = Date.now();
+        stallStartedPausedClock = pausedClock();
+        stallStartedPosition = video?.currentTime ?? 0;
         stallCeilingTimer = setTimeout(onStallCeiling, ceilingMs);
         return;
       }
@@ -44039,85 +44367,144 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       loadSession++;
       teardownPipeline(new Error("HLS load cancelled: playback stalled"));
       isReconnecting = false;
-      stallStartedAt = 0;
+      clearStallCeiling();
       emitReconnectExhausted(elapsed, mergedConfig.stallTimeoutMs ?? 0, true);
     };
     const startStallWatchdog = () => {
       if (!video || stallWatchdogTimer) return;
-      lastStallCheckTime = Date.now();
+      stallSeekedCleanup?.();
+      stallSeekedCleanup = null;
       lastStallCheckPosition = video.currentTime;
+      stalledMs = 0;
+      nudgedThisStall = false;
+      providerSeekActive = false;
+      seekedSinceCheck = false;
       seekingSince = 0;
+      const fastPath = isNative && api?.getState("live") === true;
       const levelTargetDuration = hls?.targetDuration ?? hls?.levels?.[hls?.currentLevel]?.details?.targetduration ?? 0;
       const targetDuration = Math.max(15, 4 * (levelTargetDuration || 0) || 15);
-      const checkInterval = Math.min(targetDuration * 1e3, 3e4);
+      const checkInterval = fastPath ? NATIVE_LIVE_TICK_MS : Math.min(targetDuration * 1e3, 3e4);
       stallCheckIntervalMs = checkInterval;
       lastCheckRanAt = Date.now();
+      lastCheckPausedClock = pausedClock();
+      const media = video;
+      const onSeeked = () => {
+        lastStallCheckPosition = media.currentTime;
+        seekedSinceCheck = true;
+      };
+      media.addEventListener("seeked", onSeeked);
+      stallSeekedCleanup = () => media.removeEventListener("seeked", onSeeked);
+      const schedule = () => {
+        stallWatchdogTimer = setTimeout(check, checkInterval);
+      };
+      const resetClock = (keepSeekingSince = false) => {
+        stalledMs = 0;
+        nudgedThisStall = false;
+        providerSeekActive = false;
+        lastStallCheckPosition = video?.currentTime ?? 0;
+        if (!keepSeekingSince) seekingSince = 0;
+      };
       const check = () => {
         if (!video || !api) return;
         const ranAt = Date.now();
         const sinceLastCheck = ranAt - lastCheckRanAt;
-        const late = sinceLastCheck > 2 * checkInterval;
+        const late = sinceLastCheck > Math.max(2 * checkInterval, SUSPEND_GAP_FLOOR_MS);
         lastCheckRanAt = ranAt;
+        const pausedNow = pausedClock();
+        const pausedInTick = pausedNow - lastCheckPausedClock;
+        lastCheckPausedClock = pausedNow;
         if (late) {
           api.logger.info("Stall check ran late; page was suspended, not stalled", {
             sinceLastCheckMs: Math.round(sinceLastCheck)
           });
-          lastStallCheckTime = ranAt;
-          lastStallCheckPosition = video.currentTime;
-          seekingSince = 0;
-          stallWatchdogTimer = setTimeout(check, checkInterval);
+          resetClock();
+          seekedSinceCheck = false;
+          schedule();
           return;
         }
-        const isPlaying = api.getState("playing");
+        if (api.getState("paused")) {
+          lastStallCheckPosition = video.currentTime;
+          seekedSinceCheck = false;
+          seekingSince = 0;
+          schedule();
+          return;
+        }
         const isSeeking = api.getState("seeking");
+        const eligible = stallCountable && !api.getState("ended") && stallCheckable();
         let stuckSeeking = false;
-        if (isPlaying && isSeeking && stallCheckable()) {
+        if (eligible && isSeeking) {
           if (seekingSince === 0) seekingSince = Date.now();
           stuckSeeking = Date.now() - seekingSince >= targetDuration * 1e3;
         } else {
           seekingSince = 0;
         }
-        if (!isPlaying || isSeeking && !stuckSeeking || !stallCheckable()) {
-          lastStallCheckTime = Date.now();
-          lastStallCheckPosition = video.currentTime;
-          stallWatchdogTimer = setTimeout(check, checkInterval);
+        const viewerSeeking = isSeeking && !providerSeekActive;
+        if (!eligible || viewerSeeking && !stuckSeeking) {
+          resetClock(true);
+          seekedSinceCheck = false;
+          schedule();
           return;
         }
-        const elapsed = stuckSeeking ? Date.now() - seekingSince : Date.now() - lastStallCheckTime;
+        if (seekedSinceCheck) {
+          seekedSinceCheck = false;
+          if (!providerSeekActive) {
+            stalledMs = 0;
+            nudgedThisStall = false;
+          }
+        }
+        if (providerSeekActive && !isSeeking) providerSeekActive = false;
         const positionDelta = video.currentTime - lastStallCheckPosition;
         if (!stuckSeeking && positionDelta > 0.5) {
-          lastStallCheckTime = Date.now();
+          stalledMs = 0;
+          nudgedThisStall = false;
+          providerSeekActive = false;
           lastStallCheckPosition = video.currentTime;
           clearStallCeiling();
-        } else if (stuckSeeking || elapsed > targetDuration * 1e3) {
+          schedule();
+          return;
+        }
+        stalledMs += Math.max(0, sinceLastCheck - pausedInTick);
+        const elapsed = stuckSeeking ? Date.now() - seekingSince : stalledMs;
+        const thresholdMs = targetDuration * 1e3;
+        const overThreshold = fastPath ? elapsed >= thresholdMs : elapsed > thresholdMs;
+        if (stuckSeeking || overThreshold) {
           api.logger.warn("Playback stall detected \u2014 no timeupdate progress", {
             elapsed: Math.round(elapsed),
             currentTime: video.currentTime,
             targetDuration: Math.round(targetDuration)
           });
-          const ceilingMs = mergedConfig.stallTimeoutMs ?? 0;
-          if (ceilingMs > 0 && stallStartedAt === 0) {
-            stallStartedAt = Date.now();
-            stallCeilingTimer = setTimeout(onStallCeiling, ceilingMs);
-          }
+          armStallCeiling();
           seekingSince = 0;
+          stalledMs = 0;
+          nudgedThisStall = false;
+          providerSeekActive = false;
           const stallError = {
             type: "network",
             details: "Playback stalled \u2014 no data received",
             fatal: true
           };
+          stopStallWatchdog();
           maybeScheduleReconnect(stallError);
           return;
         }
-        stallWatchdogTimer = setTimeout(check, checkInterval);
+        const nudgeMs = mergedConfig.liveStallNudgeMs ?? DEFAULT_LIVE_STALL_NUDGE_MS;
+        if (fastPath && nudgeMs > 0 && !nudgedThisStall && stalledMs >= nudgeMs) {
+          if (nudgeNativeLiveStall()) {
+            nudgedThisStall = true;
+            armStallCeiling();
+          }
+        }
+        schedule();
       };
-      stallWatchdogTimer = setTimeout(check, checkInterval);
+      schedule();
     };
     const stopStallWatchdog = () => {
       if (stallWatchdogTimer) {
         clearTimeout(stallWatchdogTimer);
         stallWatchdogTimer = null;
       }
+      stallSeekedCleanup?.();
+      stallSeekedCleanup = null;
     };
     const emitReconnectExhausted = (elapsedMs, windowMs, stalled = false) => {
       if (reconnectExhausted) return;
@@ -44208,6 +44595,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       const saved_src = currentSrc;
       const was_live = api.getState("live");
       const was_native = isNative;
+      const was_idle = nativePhase === "deferred" || nativePhase === "released";
       const resume_position = reconnectResumePosition;
       api.logger.info(`Auto-reconnect attempt ${reconnectAttempts}`, { src: sanitizeUrl(saved_src) });
       try {
@@ -44219,6 +44607,18 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         currentSrc = saved_src;
         api.setState("playbackState", "loading");
         if (was_native && loader.supportsNativeHLS()) {
+          if (api.getState("paused") && (was_idle || mergedConfig.autoStartLoad === false && was_live)) {
+            releaseNativeSource(saved_src);
+            api.setState("playbackState", "ready");
+            api.setState("buffering", false);
+            api.emit("error:recovered", {
+              attempt: reconnectAttempts,
+              elapsedMs: Date.now() - reconnectWindowStart
+            });
+            api.logger.info("Auto-reconnect: viewer is paused; the next play loads the source");
+            cancelReconnect();
+            return;
+          }
           await loadNative(saved_src, false, { phase: "reconnect", attempt: reconnectAttempts });
         } else {
           await loadWithHlsJs(saved_src);
@@ -44239,7 +44639,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         api.logger.info("Auto-reconnect succeeded");
         cancelReconnect(true);
         const wasPaused = api.getState("paused");
-        if (api.getState("playing")) startStallWatchdog();
+        if (!wasPaused) startStallWatchdog();
         if (!wasPaused) {
           try {
             await video?.play();
@@ -44250,6 +44650,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           }
         } else {
           api.logger.info("Stream reconnected while paused; maintaining pause at live edge");
+          onPausedChanged(true);
         }
       } catch {
         if (session !== loadSession) return;
@@ -44258,6 +44659,108 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       } finally {
         isReconnecting = false;
       }
+    };
+    const clearPauseReleaseTimer = () => {
+      if (pauseReleaseTimer) {
+        clearTimeout(pauseReleaseTimer);
+        pauseReleaseTimer = null;
+      }
+    };
+    const armPlayIntent = (start) => {
+      removePlayHook?.();
+      const el = video;
+      if (!el) return;
+      const session = loadSession;
+      const hadOwnPlay = Object.prototype.hasOwnProperty.call(el, "play");
+      const prior = el.play;
+      const remove = () => {
+        if (removePlayHook === remove) removePlayHook = null;
+        if (el.play !== wrapper) return;
+        if (hadOwnPlay) el.play = prior;
+        else delete el.play;
+      };
+      const wrapper = function(...args) {
+        remove();
+        if (session === loadSession && api) start();
+        return prior.apply(el, args);
+      };
+      el.play = wrapper;
+      removePlayHook = remove;
+    };
+    const beginNativeFetch = (src, resume, attached) => {
+      if (!api || src !== currentSrc) return;
+      const session = loadSession;
+      const attachment = attached ?? attachNative(src, resume ? { phase: "resume", attempt: 1 } : void 0);
+      if (!resume) {
+        fetchNative(src, true, attachment, true).catch(() => {
+        });
+        return;
+      }
+      api.setState("playbackState", "loading");
+      api.setState("buffering", true);
+      fetchNative(src, false, attachment).then(
+        () => {
+          if (session !== loadSession || !api) return;
+          applyAudioState();
+          rejoinNativeLiveEdge();
+          api.setState("playbackState", "ready");
+          api.setState("buffering", false);
+          if (api.getState("paused")) onPausedChanged(true);
+        },
+        (error) => {
+          if (session !== loadSession || !api) return;
+          const message = error instanceof Error ? error.message : "Failed to load HLS source";
+          const failure = message === LOAD_TIMEOUT_MESSAGE ? buildLoadTimeoutError(0) : { type: "network", details: message, fatal: true };
+          if (!canAutoReconnect(failure)) {
+            api.logger.warn("Native live resume failed and auto-reconnect is off", { message });
+            teardownPipeline();
+            video?.removeAttribute("src");
+            video?.load();
+            emitFatalError(failure, false, message === LOAD_TIMEOUT_MESSAGE ? LOAD_TIMEOUT_MESSAGE : void 0);
+            return;
+          }
+          api.logger.warn("Native live resume failed; handing off to auto-reconnect", { message });
+          maybeScheduleReconnect(failure);
+        }
+      );
+    };
+    const releaseNativeSource = (src) => {
+      const el = video;
+      if (!el || !api) return;
+      teardownPipeline(new Error("HLS load cancelled: native source released"));
+      el.removeAttribute("src");
+      el.load();
+      clearStallCeiling();
+      stallCountable = false;
+      const resume = hasPlayedContent;
+      nativePhase = resume ? "released" : "deferred";
+      armPlayIntent(() => beginNativeFetch(src, resume));
+    };
+    const deferNativeLoad = (src) => {
+      const el = getOrCreateVideo();
+      el.preload = "none";
+      if (el.getAttribute("src") !== null) {
+        el.removeAttribute("src");
+        el.load();
+      }
+      const attachment = attachNative(src);
+      nativePhase = "deferred";
+      armPlayIntent(() => beginNativeFetch(src, false, attachment));
+      return Promise.resolve();
+    };
+    const onPausedChanged = (paused) => {
+      clearPauseReleaseTimer();
+      const releaseMs = mergedConfig.nativePauseReleaseMs ?? 0;
+      if (!paused || releaseMs <= 0) return;
+      if (!isNative || nativePhase !== "loaded" || !api?.getState("live")) return;
+      const session = loadSession;
+      pauseReleaseTimer = setTimeout(() => {
+        pauseReleaseTimer = null;
+        if (session !== loadSession || !isNative || nativePhase !== "loaded") return;
+        if (!api?.getState("paused") || !api.getState("live") || !currentSrc) return;
+        api.logger.info("Native live source paused; releasing it", { afterMs: releaseMs });
+        releaseNativeSource(currentSrc);
+      }, releaseMs);
     };
     const plugin = {
       id: "hls-provider",
@@ -44425,12 +44928,18 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           unsubLive();
         });
         const unsubPlayState = api.subscribeToState((event) => {
-          if (event.key === "playing") {
-            if (event.value) {
-              startStallWatchdog();
-            } else {
-              stopStallWatchdog();
-            }
+          if (event.key === "playing" && event.value) {
+            stallCountable = true;
+            playIntentSeen = true;
+            startStallWatchdog();
+          }
+          if (event.key === "waiting" && !event.value && stallCountable && !isReconnecting && !reconnectTimer) {
+            startStallWatchdog();
+          }
+          if (event.key === "paused") {
+            syncPaused(Boolean(event.value));
+            if (!event.value) playIntentSeen = true;
+            onPausedChanged(Boolean(event.value));
           }
         });
         api.onDestroy(unsubPlayState);
@@ -44460,6 +44969,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         const session = ++loadSession;
         cancelReconnect();
         hasPlayedContent = false;
+        playIntentSeen = false;
         isLiveClassified = false;
         api.setState("live", false);
         const superseded = new Error("HLS load cancelled: superseded by a new load");
@@ -44474,13 +44984,13 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         let load;
         if (api.getState("airplayActive") && loader.supportsNativeHLS()) {
           api.logger.info("Using native HLS (AirPlay active)");
-          load = loadNative(src, true);
+          load = mergedConfig.autoStartLoad === false ? deferNativeLoad(src) : loadNative(src, true);
         } else if (loader.isHlsJsSupported()) {
           api.logger.info(`Using ${variant.engineLabel} for HLS playback`);
           load = loadWithHlsJs(src);
         } else if (loader.supportsNativeHLS()) {
           api.logger.info("Using native HLS playback (hls.js not supported)");
-          load = loadNative(src, true);
+          load = mergedConfig.autoStartLoad === false ? deferNativeLoad(src) : loadNative(src, true);
         } else {
           const probes = loader.describeSupport();
           const message = `HLS playback not supported in this browser (${summarizeSupport(probes)})`;
@@ -44597,7 +45107,8 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         cleanup(new Error("HLS load cancelled: switching to native HLS"));
         currentSrc = savedSrc;
         lastKnownTargetLatency = savedTargetLatency;
-        const load = loadNative(
+        const deferred = mergedConfig.autoStartLoad === false && !wasPlaying && !playIntentSeen && api?.getState("paused") !== false;
+        const load = deferred ? deferNativeLoad(savedSrc) : loadNative(
           savedSrc,
           takes_over,
           takes_over ? void 0 : { phase: "switch", attempt: 1 }
@@ -44605,9 +45116,10 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         takeOverUserLoad(session, load);
         await load;
         if (session !== loadSession) return;
-        if (video && currentTime > 0) {
+        if (!deferred && video && currentTime > 0) {
           video.currentTime = currentTime;
         }
+        if (!deferred && api?.getState("paused")) onPausedChanged(true);
         if (wasPlaying && video) {
           try {
             await video.play();
@@ -50359,10 +50871,163 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
     };
   }
 
+  // packages/plugins/captions/src/caption-style.ts
+  var DEFAULT_STYLE_STORAGE_KEY = "scarlett-caption-style";
+  var STORAGE_VERSION = 1;
+  var DEFAULT_BACKGROUND_ALPHA = 0.8;
+  var PALETTE = {
+    white: "#ffffff",
+    yellow: "#ffff00",
+    green: "#00ff00",
+    cyan: "#00ffff",
+    blue: "#0000ff",
+    magenta: "#ff00ff",
+    red: "#ff0000",
+    black: "#000000"
+  };
+  var EDGE_SHADOWS = {
+    none: "none",
+    "drop-shadow": "0.06em 0.06em 0.12em rgba(0, 0, 0, 0.9)",
+    raised: "-0.04em -0.04em 0 #fff, 0.04em 0.04em 0 #000",
+    depressed: "0.04em 0.04em 0 #fff, -0.04em -0.04em 0 #000",
+    outline: "-0.05em -0.05em 0 #000, 0.05em -0.05em 0 #000, -0.05em 0.05em 0 #000, 0.05em 0.05em 0 #000"
+  };
+  var FONT_SIZES = [50, 75, 100, 150, 200];
+  var BACKGROUND_OPACITIES = [0, 0.25, 0.5, 0.75, 1];
+  var FONT_FAMILIES = ["sans-serif", "serif", "monospace"];
+  var HEX_COLOR = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
+  function isColor(value) {
+    return typeof value === "string" && (Object.prototype.hasOwnProperty.call(PALETTE, value) || HEX_COLOR.test(value));
+  }
+  var VALIDATORS = {
+    fontSize: (value) => typeof value === "number" && FONT_SIZES.includes(value),
+    color: isColor,
+    backgroundColor: isColor,
+    backgroundOpacity: (value) => typeof value === "number" && BACKGROUND_OPACITIES.includes(value),
+    edgeStyle: (value) => typeof value === "string" && Object.prototype.hasOwnProperty.call(EDGE_SHADOWS, value),
+    fontFamily: (value) => typeof value === "string" && FONT_FAMILIES.includes(value)
+  };
+  function isCaptionStyleKey(key) {
+    return Object.prototype.hasOwnProperty.call(VALIDATORS, key);
+  }
+  function sanitizeCaptionStyle(input) {
+    const style = {};
+    const rejected = [];
+    if (typeof input !== "object" || input === null || Array.isArray(input)) {
+      return { style: {}, rejected };
+    }
+    for (const [key, value] of Object.entries(input)) {
+      if (value === void 0) continue;
+      if (isCaptionStyleKey(key) && VALIDATORS[key](value)) {
+        style[key] = value;
+      } else {
+        rejected.push(key);
+      }
+    }
+    return { style, rejected };
+  }
+  function toRgb(color) {
+    let hex2 = (PALETTE[color] ?? color).slice(1);
+    if (hex2.length === 3) {
+      hex2 = hex2.replace(/./g, "$&$&");
+    }
+    const value = parseInt(hex2, 16);
+    return [value >> 16 & 255, value >> 8 & 255, value & 255];
+  }
+  function buildCueCss(scopeSelector, style) {
+    const declarations = [];
+    if (style.fontSize !== void 0) {
+      declarations.push(`font-size: ${style.fontSize}%`);
+    }
+    if (style.color !== void 0) {
+      declarations.push(`color: ${PALETTE[style.color] ?? style.color}`);
+    }
+    if (style.backgroundColor !== void 0 || style.backgroundOpacity !== void 0) {
+      const [r, g, b] = toRgb(style.backgroundColor ?? "black");
+      const alpha = style.backgroundOpacity ?? DEFAULT_BACKGROUND_ALPHA;
+      declarations.push(`background-color: rgba(${r}, ${g}, ${b}, ${alpha})`);
+    }
+    if (style.edgeStyle !== void 0) {
+      declarations.push(`text-shadow: ${EDGE_SHADOWS[style.edgeStyle]}`);
+    }
+    if (style.fontFamily !== void 0) {
+      declarations.push(`font-family: ${style.fontFamily}`);
+    }
+    if (declarations.length === 0) return "";
+    return `${scopeSelector} video::cue { ${declarations.join("; ")}; }`;
+  }
+  var memoryStyles = /* @__PURE__ */ new Map();
+  var knownRaw = /* @__PURE__ */ new Map();
+  function readStoredStyle(key) {
+    const held = memoryStyles.get(key);
+    let raw;
+    try {
+      raw = localStorage.getItem(key);
+    } catch {
+      if (held === void 0 || held === null) return {};
+      return { ...held };
+    }
+    if (held !== void 0) {
+      const unchanged = !knownRaw.has(key) || knownRaw.get(key) === raw;
+      knownRaw.set(key, raw);
+      if (unchanged) return held === null ? {} : { ...held };
+      memoryStyles.delete(key);
+    } else {
+      knownRaw.set(key, raw);
+    }
+    if (raw === null) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed !== "object" || parsed === null || parsed.v !== STORAGE_VERSION) {
+        return {};
+      }
+      return sanitizeCaptionStyle(parsed.style).style;
+    } catch {
+      return {};
+    }
+  }
+  function writeStoredStyle(key, style) {
+    try {
+      if (style === null) {
+        localStorage.removeItem(key);
+        knownRaw.set(key, null);
+      } else {
+        const raw = JSON.stringify({ v: STORAGE_VERSION, style });
+        localStorage.setItem(key, raw);
+        knownRaw.set(key, raw);
+      }
+      memoryStyles.delete(key);
+    } catch {
+      memoryStyles.set(key, style === null ? null : { ...style });
+      try {
+        knownRaw.set(key, localStorage.getItem(key));
+      } catch {
+        knownRaw.delete(key);
+      }
+    }
+  }
+
   // packages/plugins/captions/src/version.ts
   var PKG_VERSION14 = typeof __PKG_VERSION__ !== "undefined" ? __PKG_VERSION__ : "0.0.0-dev";
 
   // packages/plugins/captions/src/index.ts
+  var SCOPE_ATTRIBUTE = "data-sp-caption-scope";
+  var SCOPE_COUNTER_KEY = /* @__PURE__ */ Symbol.for("@scarlett-player/captions/scope-counter");
+  var localScopeCounter = 0;
+  function nextScopeId() {
+    let next = localScopeCounter + 1;
+    try {
+      const registry = globalThis;
+      const shared = registry[SCOPE_COUNTER_KEY];
+      if (typeof shared === "number" && shared >= next) {
+        next = shared + 1;
+      }
+      registry[SCOPE_COUNTER_KEY] = next;
+    } catch {
+    }
+    localScopeCounter = next;
+    return String(next);
+  }
   var HLS_SUBTITLE_TRACKS_UPDATED = "hlsSubtitleTracksUpdated";
   var HLS_SUBTITLE_TRACK_SWITCH = "hlsSubtitleTrackSwitch";
   var HLS_INSTANCE_RETRY_MS = 500;
@@ -50381,6 +51046,42 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
     const autoSelect = config.autoSelect ?? false;
     const defaultLanguage = config.defaultLanguage ?? "en";
     const defaultSource = config.sources?.find((source) => source.default) ?? null;
+    const persistStyle = config.persistStyle !== false;
+    const styleStorageKey = typeof config.styleStorageKey === "string" && config.styleStorageKey ? config.styleStorageKey : DEFAULT_STYLE_STORAGE_KEY;
+    const { style: configStyle, rejected: rejectedConfigKeys } = sanitizeCaptionStyle(config.style);
+    let viewerStyle = {};
+    let styleEl = null;
+    let scopedContainer = null;
+    let scopeId = "";
+    const effectiveStyle = () => ({ ...configStyle, ...viewerStyle });
+    const applyStyle = () => {
+      if (!api || !scopedContainer) return;
+      const effective = effectiveStyle();
+      const css = buildCueCss(`[${SCOPE_ATTRIBUTE}="${scopeId}"]`, effective);
+      if (!css) {
+        styleEl?.remove();
+        styleEl = null;
+      } else {
+        if (!styleEl || styleEl.parentNode !== scopedContainer) {
+          styleEl?.remove();
+          styleEl = document.createElement("style");
+          styleEl.setAttribute("data-sp-caption-style", "");
+          scopedContainer.appendChild(styleEl);
+        }
+        styleEl.textContent = css;
+      }
+      api.setState("captionStyle", effective);
+    };
+    const removeStyle = () => {
+      styleEl?.remove();
+      styleEl = null;
+      scopedContainer?.removeAttribute(SCOPE_ATTRIBUTE);
+      scopedContainer = null;
+    };
+    const persistViewerStyle = () => {
+      if (!persistStyle) return;
+      writeStoredStyle(styleStorageKey, Object.keys(viewerStyle).length > 0 ? viewerStyle : null);
+    };
     const getVideo3 = () => {
       if (video) return video;
       video = api?.container.querySelector("video") ?? null;
@@ -50575,6 +51276,17 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         api.logger.debug("Captions plugin initialized");
         api.setState("textTracks", []);
         api.setState("currentTextTrack", null);
+        scopedContainer = api.container;
+        scopeId = nextScopeId();
+        scopedContainer.setAttribute(SCOPE_ATTRIBUTE, scopeId);
+        if (rejectedConfigKeys.length > 0) {
+          api.logger.warn("Ignoring invalid caption style config", { rejected: rejectedConfigKeys });
+        }
+        if (persistStyle) {
+          viewerStyle = { ...readStoredStyle(styleStorageKey), ...viewerStyle };
+        }
+        api.defineState("captionStyle", effectiveStyle());
+        applyStyle();
         const unsubTrackText = api.on("track:text", ({ trackId }) => {
           selectTrack(trackId);
         });
@@ -50604,6 +51316,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           unsubscribeFromHls();
           unobserveTextTracks();
           cleanupTracks();
+          removeStyle();
         });
       },
       destroy() {
@@ -50611,8 +51324,39 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         unsubscribeFromHls();
         unobserveTextTracks();
         cleanupTracks();
+        removeStyle();
         video = null;
         api = null;
+      },
+      getCaptionStyle() {
+        return effectiveStyle();
+      },
+      getCaptionStyleOverrides() {
+        return { ...viewerStyle };
+      },
+      setCaptionStyle(patch) {
+        if (typeof patch !== "object" || patch === null) return;
+        const next = { ...viewerStyle };
+        const values = {};
+        for (const [key, value] of Object.entries(patch)) {
+          if (value === null && isCaptionStyleKey(key)) {
+            delete next[key];
+          } else {
+            values[key] = value;
+          }
+        }
+        const { style, rejected } = sanitizeCaptionStyle(values);
+        if (rejected.length > 0) {
+          api?.logger.warn("Ignoring invalid caption style values", { rejected });
+        }
+        viewerStyle = { ...next, ...style };
+        persistViewerStyle();
+        applyStyle();
+      },
+      resetCaptionStyle() {
+        viewerStyle = {};
+        persistViewerStyle();
+        applyStyle();
       }
     };
   }
@@ -58716,7 +59460,7 @@ ${indent}src: ${tsString(config.src)},`;
   }
 
   // demo/demo.ts
-  var VERSION = true ? "1.27.1" : "dev";
+  var VERSION = true ? "1.28.0" : "dev";
   window.SCARLETT_VERSION = VERSION;
   var VIDEO_DURATION_SECONDS = 634;
   var CAPTIONS_VTT_EN = `WEBVTT

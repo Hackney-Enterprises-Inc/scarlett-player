@@ -1,6 +1,6 @@
 # Scarlett Player
 
-> Open-source, plugin-based video and audio player for the web, written in TypeScript: HLS adaptive streaming, native formats, WHEP live playback, captions, chapters, clips and casting, with a Vue wrapper and a CDN embed. Published to npm as @scarlett-player/* packages, all at one version (currently 1.27.1). MIT licensed.
+> Open-source, plugin-based video and audio player for the web, written in TypeScript: HLS adaptive streaming, native formats, WHEP live playback, captions, chapters, clips and casting, with a Vue wrapper and a CDN embed. Published to npm as @scarlett-player/* packages, all at one version (currently 1.28.0). MIT licensed.
 
 # Scarlett Player - Architecture
 
@@ -725,6 +725,29 @@ Recovery lives in the provider, not in core. In `@scarlett-player/hls`:
   resets only on real playback progress. At the ceiling the same
   `emitReconnectExhausted()` path runs with `detail.stalled: true`. Hidden,
   offline and paused time is not counted.
+- The stall watchdog sums eligible check gaps without progress and arms at a
+  source's first `playing`. It is not stopped by `playing: false`: a pause
+  freezes the clock (nothing added, nothing reset), so a pause/play during a
+  stall keeps detection running, and a resumed but buffering element counts. A
+  finished seek re-bases the position, so its jump is not progress. A native
+  live stream ticks at 1 s: at `liveStallNudgeMs` (4000) of stalled time
+  `nudgeNativeLiveStall()` seeks to the sync position, reusing the clamp of
+  `rejoinNativeLiveEdge()`, once per episode (and arms the ceiling), and at 15 s
+  the stall hands off to `maybeScheduleReconnect()`. Suspension tolerance is
+  `max(2 x tick, 10 s)`, for the check and for the ceiling timer.
+- Native load has an attach half (`attachNative()`: element handlers and
+  media-type evidence) and a fetch half (`fetchNative()`: `src`, the
+  `loadTimeoutMs` watchdog, `loadedmetadata`). `loadNative()` runs both.
+  With `autoStartLoad: false` the native branches of `loadSource()` and
+  `switchToNative()` run only the attach half (`deferNativeLoad()`) and wait for
+  play intent: `armPlayIntent()` puts an own-property wrapper on the element's
+  `play` that starts the fetch synchronously, then calls the original `play`, and
+  removes itself (and is removed by `teardownPipeline()`). `nativePauseReleaseMs`
+  releases a paused native live source the same way (`releaseNativeSource()`:
+  handlers off, `src` removed, `load()`), and the next play resumes it as a
+  provider reload that rejoins the live edge. `attemptReconnect()` on a paused,
+  deferred or released native source loads nothing and ends the cycle with
+  `error:recovered`.
 
 For a scheduled reconnect cycle, the ordering a UI can rely on is one or more
 `error:reconnecting`, then
@@ -1325,8 +1348,10 @@ pnpm --filter @scarlett-player/embed dev     # Vite dev server over demo.html
 
 The build is `rimraf dist && tsc && vite build && BUILD_VIDEO=true vite build &&
 BUILD_AUDIO=true vite build && BUILD_ADDON=chapters vite build &&
-BUILD_ADDON=clips vite build`: `tsc` emits the declarations, then Vite writes
-the three builds and the two addons into the same `dist`. `emptyOutDir` is
+BUILD_ADDON=clips vite build && BUILD_ADDON=analytics vite build &&
+BUILD_ADDON=playlist vite build && BUILD_ADDON=media-session vite build &&
+BUILD_ADDON=watermark vite build && BUILD_ADDON=share vite build`: `tsc` emits the declarations, then Vite writes
+the three builds and the seven addons into the same `dist`. `emptyOutDir` is
 pinned to `false` because the runs share that directory and the declarations
 are already in it.
 
@@ -1354,8 +1379,9 @@ packages/embed/
 │   ├── parser.ts          # Data attribute parsing
 │   ├── types.ts           # EmbedConfig, ScarlettPlayerGlobal, PlayerType
 │   ├── version.ts         # __PKG_VERSION__, replaced at build time
-│   └── addons/            # Addon entries (chapters.ts, clips.ts), the runtime
-│                          # lookup and the core/ui shims they build against
+│   └── addons/            # Addon entries (chapters.ts, clips.ts, analytics.ts,
+│                          # playlist.ts, media-session.ts, watermark.ts, share.ts),
+│                          # the runtime lookup and the core/ui shims they build against
 ├── tests/                 # embed, parser, iframe-error, version
 ├── demo.html              # Interactive demo page
 ├── iframe.html            # iframe embed helper (published alongside dist)
@@ -1371,6 +1397,11 @@ dist/ (generated)
 ├── embed.audio.js / embed.audio.umd.cjs        # Audio-only build
 ├── embed.addon.chapters.js / .umd.cjs          # Chapters addon
 ├── embed.addon.clips.js / .umd.cjs             # Clips addon
+├── embed.addon.analytics.js / .umd.cjs         # Analytics addon
+├── embed.addon.playlist.js / .umd.cjs          # Playlist addon
+├── embed.addon.media-session.js / .umd.cjs     # Media session addon (stem differs from the mediaSession use() name)
+├── embed.addon.watermark.js / .umd.cjs         # Watermark addon
+├── embed.addon.share.js / .umd.cjs             # Share addon
 ├── hls.<version>.js                            # Shared hls.js chunk (ESM only)
 ├── hls.light.<version>.js                      # Shared hls.js/light chunk
 ├── *.d.ts                                      # Declarations, emitted by tsc
@@ -1384,16 +1415,23 @@ dist/ (generated)
 | Full (`embed`) | `src/index.ts` | hls, native, ui, audio-ui, analytics, playlist, media-session, watermark, captions, gestures, share |
 | Video (`embed.video`) | `src/index-video.ts` | hls, native, ui, watermark, captions, gestures, share |
 | Audio (`embed.audio`) | `src/index-audio.ts` | hls/light, native, audio-ui, playlist, media-session |
-| Addons (`embed.addon.chapters`, `embed.addon.clips`) | `src/addons/chapters.ts`, `src/addons/clips.ts` | chapters, clips; each registers into the embed already on the page |
+| Addons (`embed.addon.chapters`, `embed.addon.clips`, `embed.addon.analytics`, `embed.addon.playlist`, `embed.addon.media-session`, `embed.addon.watermark`, `embed.addon.share`) | `src/addons/<stem>.ts` for each of the seven stems | each registers into the embed already on the page |
 
-Chapters and clips are not in any embed build; they ship as addons, separate
-files a page loads after a Full or Video build. An addon registers its plugin
-through `ScarlettPlayer.use()` and reaches core and the UI only through the
-embed's frozen `ScarlettPlayer.addonRuntime`, so its control lands in the
-embed's own control bar (the UI control registry is per module copy). The
-builds stay as they are; new features are addons. Load order, the version rule
-and the clips CSRF opt-in are in the
-[embed README's Addons section](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/embed/README.md#addons).
+Chapters, clips, analytics, watermark and share are not in the Full or Video
+build in 2.0, and playlist and media session leave Full the same way;
+the Audio build keeps its bundled playlist and media session (O2). In 1.28 the
+five plugins a build carries today are still bundled in the builds that carried them and ship as addons
+beside those builds (the Audio build refuses the playlist and media-session
+addons). An addon registers its
+plugin through `ScarlettPlayer.use()` and reaches core and the UI only through
+the embed's frozen `ScarlettPlayer.addonRuntime`, so a control it registers
+reaches the embed's own registry (the UI control registry is per module copy).
+Registering does not place a control: the embed's layout lists share, clip and
+chapters, but not the playlist's three
+([Playlist controls](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/embed/README.md#playlist-controls)). The
+builds stay as they are in 1.28; new features are addons. Load order, the
+version rule, the per-addon builds each works beside and the clips CSRF opt-in
+are in the [embed README's Addons section](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/embed/README.md#addons).
 
 All three builds assign the same `window.ScarlettPlayer` global, so a page
 loads exactly one of them, plus any addons.
@@ -1473,7 +1511,7 @@ The global surface is `ScarlettPlayerGlobal` in `src/types.ts`:
 | `initAll()` | `Promise<void>` | Re-scan the DOM for player elements |
 | `version` | `string` | The embed package version |
 | `availableTypes` | `PlayerType[]` | Which of `video` / `audio` this build ships |
-| `use(name, creator)` | `void` | Register an addon's plugin creator (`chapters` or `clips`); the addon files call it themselves |
+| `use(name, creator)` | `void` | Register an addon's plugin creator (`chapters`, `clips`, `analytics`, `playlist`, `mediaSession`, `watermark` or `share`); the addon files call it themselves, and the embed's `use()` also accepts a deprecated-bundled name to replace a bundled creator without a replacement warning in 1.28 |
 | `addonRuntime` | `AddonRuntime` | Frozen: the embed's version and its own `injectSharedStyles`, `registerControl`, `unregisterControl`, for addon bundles only |
 
 ### 3. iframe embed (isolated)
@@ -1481,7 +1519,9 @@ The global surface is `ScarlettPlayerGlobal` in `src/types.ts`:
 `iframe.html` reads its configuration from the query string: `src`, `poster`,
 `autoplay`, `muted`, `loop`, `controls`, `start-time`, `playback-rate`,
 `hide-delay`, `big-play-button`, `keyboard`, `brand-color`, `primary-color`,
-`background-color`, `share-url` and `embed-base-url`.
+`background-color`, `share-url` and `embed-base-url`. With `share-url` set, the
+page imports `embed.addon.share.js` from the directory it loaded the embed from
+before it calls `create()`; a failed import is not fatal.
 
 ```html
 <iframe
@@ -1685,7 +1725,7 @@ table, and watch what Vite prints during `pnpm build`.
 ```bash
 pnpm install
 pnpm --filter @scarlett-player/embed dev        # Vite dev server
-pnpm --filter @scarlett-player/embed build      # all three builds and both addons
+pnpm --filter @scarlett-player/embed build      # all three builds and seven addons
 pnpm --filter @scarlett-player/embed test       # vitest
 pnpm --filter @scarlett-player/embed typecheck
 ```
@@ -2141,6 +2181,11 @@ test(core): add PluginManager integration tests
 7. `pnpm run typecheck`
 8. `pnpm run test`
 
+On pull requests only, one more cheap step runs after the documentation build
+check: `node scripts/release-notify.mjs --dry-run`. It builds the release Slack
+message from the current CHANGELOGs and prints it without sending anything, so a
+CHANGELOG format change shows up before a release rather than during one.
+
 On a push to `main` — not on pull requests — CI then installs Chromium and
 ffmpeg, generates the HLS fixture with `node scripts/hls-fixture.mjs`, and runs
 `node scripts/verify-browser.mjs` against a freshly built demo bundle, which it
@@ -2173,6 +2218,46 @@ If a publish target fails, fix the cause and start the workflow again from
 Actions > Release > Run workflow on `main`. Packages already on npm are
 skipped. Do not use "Re-run jobs" on the failed run: it would version the old
 merge commit again and stop when `main` already has the release commit.
+
+Once a release is fully out (npm, demo, tag, GitHub release and CDN), the
+`notify` job posts one Slack message with the version, the changelog entries
+(de-duplicated across packages) and links to the release, the run, npm and the
+CDN. It is skipped on ordinary merges and on any failed release. It needs the
+repository secret `SLACK_RELEASE_WEBHOOK_URL`, an incoming-webhook URL that fixes
+the channel; keep it in Doppler and let the Doppler sync mirror it, like the
+`B2_*` values. Without the secret the job logs a warning and stays green. For
+the first release, point the webhook at a private test channel and re-point it
+afterwards.
+
+To preview the message without sending it:
+`node scripts/release-notify.mjs --dry-run --version <version>`. It never reads
+the secret and makes no network call.
+
+A message goes out once per release: after Slack accepts it, the script appends
+an invisible `<!-- slack-notified -->` marker to the GitHub release body, and a
+re-run sees it and stops. If the notify job fails, retry it with "Re-run failed
+jobs", not Run workflow (the tag exists, so Run workflow would skip it). If a
+failure says the message WAS sent but marking failed, do not re-run; it would
+post a duplicate. If you finish a failed CDN upload by hand with
+`doppler run -- ./scripts/upload-cdn.sh`, no notification goes out.
+
+A network error from the script says the message MAY have been sent. Check the
+Slack channel before re-running the job; a re-run posts a duplicate if the first
+post arrived. A non-2xx response from Slack means it was not sent.
+
+If npm published but the demo step failed, the tag exists and the release job
+fails, so `notify` (and `cdn`) are skipped, and a rerun finds the tag and skips
+them again. No Slack message is ever sent for that release. Recover by hand:
+finish the CDN upload with `doppler run -- ./scripts/upload-cdn.sh`, then
+preview with `node scripts/release-notify.mjs --dry-run --version <version>`
+and post the message to the channel manually.
+
+The CI dry-run step fails if a version's changelog section has entries the
+parser cannot read, which means the changelog format changed and
+`scripts/release-notify/summary.mjs` needs updating.
+
+For the changeset and version flow see the "Versioning" section of the root
+`README.md`.
 
 Never commit `demo/demo.bundle.js` or `docs/demo/demo.bundle.js`. The release
 workflow rebuilds and commits both on every push to `main`, so a bundle
