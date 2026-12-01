@@ -19,10 +19,16 @@
  * that leaves the menu with no rows at all, the gear itself is hidden.
  */
 
-import type { AudioTrack, IPluginAPI, MediaSource, QualityLevel, TextTrack } from '@scarlett-player/core';
+import type {
+  AudioTrack,
+  IPluginAPI,
+  MediaSource,
+  QualityLevel,
+  TextTrack,
+} from "@scarlett-player/core";
 import type { Control } from './Control';
 import { icons } from '../icons';
-import { createElement, createButton } from '../utils';
+import { createElement, createButton, setAttr } from '../utils';
 
 /** A caption style option list, one per style field. */
 type CaptionStyleOptionPanel =
@@ -667,13 +673,15 @@ export class SettingsMenu implements Control {
     const currentQuality = this.api.getState('currentQuality');
     const activeId = currentQuality?.id || 'auto';
 
+    const group = this.createChoiceGroup("Quality");
+
     // Auto option
-    const autoItem = this.createMenuItem('Auto', 'auto', activeId === 'auto');
+    const autoItem = this.createChoiceItem("Auto", "auto", activeId === "auto");
     autoItem.addEventListener('click', (e) => {
       e.preventDefault();
       this.selectQuality('auto');
     });
-    this.panel.appendChild(autoItem);
+    group.appendChild(autoItem);
 
     // Quality levels sorted by height descending
     const sorted = [...qualities].sort(
@@ -681,13 +689,15 @@ export class SettingsMenu implements Control {
     );
     for (const q of sorted) {
       if (q.id === 'auto') continue;
-      const item = this.createMenuItem(q.label, q.id, q.id === activeId);
+      const item = this.createChoiceItem(q.label, q.id, q.id === activeId);
       item.addEventListener('click', (e) => {
         e.preventDefault();
         this.selectQuality(q.id);
       });
-      this.panel.appendChild(item);
+      group.appendChild(item);
     }
+
+    this.panel.appendChild(group);
   }
 
   private renderSpeedPanel(): void {
@@ -699,16 +709,23 @@ export class SettingsMenu implements Control {
     this.panel.appendChild(header);
 
     const currentRate = this.api.getState('playbackRate') ?? 1;
+    const group = this.createChoiceGroup("Speed");
 
     for (const opt of SPEED_OPTIONS) {
       const isActive = Math.abs(currentRate - opt.value) < 0.01;
-      const item = this.createMenuItem(opt.label, String(opt.value), isActive);
+      const item = this.createChoiceItem(
+        opt.label,
+        String(opt.value),
+        isActive,
+      );
       item.addEventListener('click', (e) => {
         e.preventDefault();
         this.selectSpeed(opt.value);
       });
-      this.panel.appendChild(item);
+      group.appendChild(item);
     }
+
+    this.panel.appendChild(group);
   }
 
   private renderCaptionsPanel(): void {
@@ -723,23 +740,31 @@ export class SettingsMenu implements Control {
     const currentTextTrack: TextTrack | null = this.api.getState('currentTextTrack');
     const activeId = currentTextTrack?.id || 'off';
 
+    const group = this.createChoiceGroup("Captions");
+
     // Off option
-    const offItem = this.createMenuItem('Off', 'off', activeId === 'off');
+    const offItem = this.createChoiceItem("Off", "off", activeId === "off");
     offItem.addEventListener('click', (e) => {
       e.preventDefault();
       this.selectCaption(null);
     });
-    this.panel.appendChild(offItem);
+    group.appendChild(offItem);
 
     // Text tracks
     for (const track of textTracks) {
-      const item = this.createMenuItem(track.label, track.id, track.id === activeId);
+      const item = this.createChoiceItem(
+        track.label,
+        track.id,
+        track.id === activeId,
+      );
       item.addEventListener('click', (e) => {
         e.preventDefault();
         this.selectCaption(track.id);
       });
-      this.panel.appendChild(item);
+      group.appendChild(item);
     }
+
+    this.panel.appendChild(group);
 
     // Style row, only with a captions plugin that can style cues.
     const styleApi = this.getCaptionStyleApi();
@@ -780,7 +805,8 @@ export class SettingsMenu implements Control {
       this.panel.appendChild(this.createMainRow(def.label, valueLabel, () => this.showPanel(def.panel)));
     }
 
-    const resetItem = this.createMenuItem('Reset', 'reset', false);
+    // An action, not a choice: a plain menu item with no checked state.
+    const resetItem = this.createMenuItem("Reset", "reset");
     resetItem.addEventListener('click', (e) => {
       e.preventDefault();
       this.getCaptionStyleApi()?.resetCaptionStyle();
@@ -791,9 +817,9 @@ export class SettingsMenu implements Control {
 
   /**
    * Render the option list for one caption style field: "Default" plus the
-   * field's options. The checkmark follows the viewer's own choice, so
-   * "Default" is checked while the viewer has not set the field, even when an
-   * integrator default is in effect.
+   * field's options. The checked state (checkmark and `aria-checked`) follows
+   * the viewer's own choice, so "Default" is checked while the viewer has not
+   * set the field, even when an integrator default is in effect.
    *
    * @param panel - The option panel to render
    */
@@ -812,21 +838,33 @@ export class SettingsMenu implements Control {
 
     const override = styleApi.getCaptionStyleOverrides()[def.field];
 
-    const defaultItem = this.createMenuItem('Default', 'default', override === undefined);
+    const group = this.createChoiceGroup(def.label);
+
+    const defaultItem = this.createChoiceItem(
+      "Default",
+      "default",
+      override === undefined,
+    );
     defaultItem.addEventListener('click', (e) => {
       e.preventDefault();
       this.selectCaptionStyle(def.field, null);
     });
-    this.panel.appendChild(defaultItem);
+    group.appendChild(defaultItem);
 
     for (const opt of def.options) {
-      const item = this.createMenuItem(opt.label, String(opt.value), opt.value === override);
+      const item = this.createChoiceItem(
+        opt.label,
+        String(opt.value),
+        opt.value === override,
+      );
       item.addEventListener('click', (e) => {
         e.preventDefault();
         this.selectCaptionStyle(def.field, opt.value);
       });
-      this.panel.appendChild(item);
+      group.appendChild(item);
     }
+
+    this.panel.appendChild(group);
   }
 
   /**
@@ -855,14 +893,22 @@ export class SettingsMenu implements Control {
     const currentAudioTrack: AudioTrack | null = this.api.getState('currentAudioTrack');
     const activeId = currentAudioTrack?.id ?? null;
 
+    const group = this.createChoiceGroup("Audio");
+
     for (const track of audioTracks) {
-      const item = this.createMenuItem(track.label, track.id, track.id === activeId);
+      const item = this.createChoiceItem(
+        track.label,
+        track.id,
+        track.id === activeId,
+      );
       item.addEventListener('click', (e) => {
         e.preventDefault();
         this.selectAudioTrack(track.id);
       });
-      this.panel.appendChild(item);
+      group.appendChild(item);
     }
+
+    this.panel.appendChild(group);
   }
 
   private selectAudioTrack(trackId: string): void {
@@ -873,11 +919,7 @@ export class SettingsMenu implements Control {
   private updateAudioActiveStates(): void {
     const currentAudioTrack: AudioTrack | null = this.api.getState('currentAudioTrack');
     const activeId = currentAudioTrack?.id ?? null;
-    const items = this.panel.querySelectorAll('.sp-settings-panel__item');
-    items.forEach((item) => {
-      const id = item.getAttribute('data-id');
-      item.classList.toggle('sp-settings-panel__item--active', id === activeId);
-    });
+    this.updateCheckedStates((id) => id === activeId);
   }
 
   private selectCaption(trackId: string | null): void {
@@ -888,11 +930,7 @@ export class SettingsMenu implements Control {
   private updateCaptionsActiveStates(): void {
     const currentTextTrack: TextTrack | null = this.api.getState('currentTextTrack');
     const activeId = currentTextTrack?.id || 'off';
-    const items = this.panel.querySelectorAll('.sp-settings-panel__item');
-    items.forEach((item) => {
-      const id = item.getAttribute('data-id');
-      item.classList.toggle('sp-settings-panel__item--active', id === activeId);
-    });
+    this.updateCheckedStates((id) => id === activeId);
   }
 
   /**
@@ -931,14 +969,72 @@ export class SettingsMenu implements Control {
     return header;
   }
 
-  private createMenuItem(
+  /**
+   * Build the named group that holds one picker's choices.
+   *
+   * @param label - Accessible name of the group
+   * @returns The empty group element
+   */
+  private createChoiceGroup(label: string): HTMLDivElement {
+    const group = createElement("div");
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", label);
+    return group;
+  }
+
+  /**
+   * Build one choice of a picker: a menu item announced as a radio button.
+   *
+   * @param label - Visible text
+   * @param dataId - Value of the `data-id` attribute
+   * @param checked - Whether this choice is the selected one
+   * @returns The choice element
+   */
+  private createChoiceItem(
     label: string,
     dataId: string,
-    isActive: boolean
+    checked: boolean,
   ): HTMLDivElement {
-    const item = createElement('div', {
-      className: `sp-settings-panel__item${isActive ? ' sp-settings-panel__item--active' : ''}`,
-    });
+    const item = this.createMenuItem(label, dataId);
+    item.setAttribute("role", "menuitemradio");
+    this.setChecked(item, checked);
+    return item;
+  }
+
+  /**
+   * Show and announce whether a choice is selected. The one writer of the
+   * checkmark class and `aria-checked`, so the two cannot disagree.
+   *
+   * @param item - A choice from {@link SettingsMenu.createChoiceItem}
+   * @param checked - Whether it is the selected one
+   */
+  private setChecked(item: HTMLElement, checked: boolean): void {
+    item.classList.toggle("sp-settings-panel__item--active", checked);
+    setAttr(item, "aria-checked", String(checked));
+  }
+
+  /**
+   * Re-apply the checked state of every choice in the open picker, in place.
+   *
+   * @param isChecked - Whether the choice with this `data-id` is selected
+   */
+  private updateCheckedStates(isChecked: (id: string | null) => boolean): void {
+    this.panel
+      .querySelectorAll<HTMLElement>('[role="menuitemradio"]')
+      .forEach((item) => {
+        this.setChecked(item, isChecked(item.getAttribute("data-id")));
+      });
+  }
+
+  /**
+   * Build a plain menu item that clicks itself on Enter or Space.
+   *
+   * @param label - Visible text
+   * @param dataId - Value of the `data-id` attribute
+   * @returns The item element
+   */
+  private createMenuItem(label: string, dataId: string): HTMLDivElement {
+    const item = createElement("div", { className: "sp-settings-panel__item" });
     item.setAttribute('role', 'menuitem');
     item.setAttribute('tabindex', '0');
     item.setAttribute('data-id', dataId);
@@ -946,8 +1042,11 @@ export class SettingsMenu implements Control {
     const labelEl = createElement('span');
     labelEl.textContent = label;
 
-    const check = createElement('span', { className: 'sp-settings-panel__check' });
+    const check = createElement("span", {
+      className: "sp-settings-panel__check",
+    });
     check.innerHTML = icons.checkmark;
+    check.setAttribute("aria-hidden", "true");
 
     item.appendChild(labelEl);
     item.appendChild(check);
@@ -986,29 +1085,22 @@ export class SettingsMenu implements Control {
   private updateQualityActiveStates(): void {
     const currentQuality = this.api.getState('currentQuality');
     const activeId = currentQuality?.id || 'auto';
-    const items = this.panel.querySelectorAll('.sp-settings-panel__item');
-    items.forEach((item) => {
-      const id = item.getAttribute('data-id');
-      item.classList.toggle('sp-settings-panel__item--active', id === activeId);
-    });
+    this.updateCheckedStates((id) => id === activeId);
   }
 
   private updateSpeedActiveStates(): void {
     const currentRate = this.api.getState('playbackRate') ?? 1;
-    const items = this.panel.querySelectorAll('.sp-settings-panel__item');
-    items.forEach((item) => {
-      const id = item.getAttribute('data-id');
-      const value = parseFloat(id || '1');
-      item.classList.toggle(
-        'sp-settings-panel__item--active',
-        Math.abs(currentRate - value) < 0.01
-      );
-    });
+    this.updateCheckedStates(
+      (id) => Math.abs(currentRate - parseFloat(id || "1")) < 0.01,
+    );
   }
 
   private getFocusableItems(): HTMLElement[] {
+    // One selector list, so actions and choices come back in DOM order.
     return Array.from(
-      this.panel.querySelectorAll<HTMLElement>('[role="menuitem"]')
+      this.panel.querySelectorAll<HTMLElement>(
+        '[role="menuitem"], [role="menuitemradio"]',
+      ),
     );
   }
 
