@@ -533,7 +533,7 @@ jobs:
             echo "| demo site | ${DEMO} |"
             echo "| GitHub release + tag | ${TAG} |"
             echo "| CDN | ${cdn} |"
-            echo "| Slack | runs in the notify job |"
+            echo "| Slack | opt-in via SLACK_RELEASE_NOTIFY; also needs a successful release, publication and CDN |"
           } >> $GITHUB_STEP_SUMMARY
 
           if [ "$NPM" = "failure" ] || [ "$DEMO" = "failure" ]; then
@@ -632,6 +632,13 @@ jobs:
   # upstream short-circuits the expression, and with it every condition has to
   # be explicit.
   #
+  # Opt-in: one of those conditions is the Actions variable
+  # SLACK_RELEASE_NOTIFY being 'true' (GitHub ignores case in this comparison,
+  # so TRUE counts). Unset, or any other value, skips the whole job, even with
+  # the webhook secret in place. A repository variable overrides an
+  # organization one of the same name. The variable only controls this job:
+  # running the script directly, and CI's dry run, do not read it.
+  #
   # Dedupe: one message per release. A rerun after a success finds the tag and
   # the release job reports published == 'false', so this job is skipped. A
   # re-run of this job alone is stopped by the `<!-- slack-notified -->` marker
@@ -657,6 +664,7 @@ jobs:
     needs: [release, cdn]
     if: >-
       always()
+      && vars.SLACK_RELEASE_NOTIFY == 'true'
       && needs.release.result == 'success'
       && needs.release.outputs.published == 'true'
       && needs.cdn.result == 'success'
@@ -675,6 +683,10 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: '24'
+          # v5 turns caching on by itself when package.json declares a
+          # packageManager, then runs pnpm to find the store. This job never
+          # installs pnpm, so 1.28.0's Notify Slack failed here.
+          package-manager-cache: false
 
       - name: Notify Slack
         env:
