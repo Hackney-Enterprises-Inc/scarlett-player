@@ -129,6 +129,14 @@ that, the Speed sub-panel is 253px tall against a 211px portrait phone player
 and loses its Back header and its first three speeds to the host's
 `overflow: hidden`.
 
+Screen readers announce which choice is selected in the settings menu. In the
+Quality, Speed, Captions, Audio and caption style option lists, each choice is
+announced as checked or not checked, matching its checkmark, within a group
+named after the list. When no choice matches the current value (a playback
+rate the menu does not list, say), none is checked. The main menu rows, the
+Back header, Style, the Caption style rows and Reset are announced as ordinary
+menu items.
+
 ### Caption style
 
 With `@scarlett-player/captions` 1.28 or later installed, the Captions panel

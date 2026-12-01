@@ -5,6 +5,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { MockPluginAPI } from '../mock-api';
 import { SettingsMenu } from '../../src/controls/SettingsMenu';
+import { uiPlugin } from "../../src/index";
 import type { QualityLevel, TextTrack } from '@scarlett-player/core';
 
 function createMockApi(overrides: Record<string, unknown> = {}): MockPluginAPI {
@@ -37,6 +38,99 @@ function createMockApi(overrides: Record<string, unknown> = {}): MockPluginAPI {
     onDestroy: vi.fn(),
     subscribeToState: vi.fn(() => vi.fn()),
   };
+}
+
+/**
+ * Read a picker's radio group, asserting on the way that every choice has an
+ * explicit `aria-checked` that agrees with its checkmark class, and that the
+ * glyph is hidden from screen readers.
+ *
+ * @param root - Element containing the open panel
+ * @param name - Accessible name of the group
+ * @returns The `data-id` of every checked choice
+ */
+function checkedIds(root: HTMLElement, name: string): (string | null)[] {
+  const group = root.querySelector(`[role="group"][aria-label="${name}"]`);
+  expect(group).not.toBeNull();
+  const radios = Array.from(group!.querySelectorAll('[role="menuitemradio"]'));
+  expect(radios.length).toBeGreaterThan(0);
+  // Every choice in the panel is a radio inside the group.
+  expect(Array.from(root.querySelectorAll('[role="menuitemradio"]'))).toEqual(
+    radios,
+  );
+
+  for (const radio of radios) {
+    const checked = radio.getAttribute("aria-checked");
+    expect(["true", "false"]).toContain(checked);
+    expect(radio.classList.contains("sp-settings-panel__item--active")).toBe(
+      checked === "true",
+    );
+    expect(
+      radio
+        .querySelector(".sp-settings-panel__check")
+        ?.getAttribute("aria-hidden"),
+    ).toBe("true");
+  }
+
+  return radios
+    .filter((radio) => radio.getAttribute("aria-checked") === "true")
+    .map((radio) => radio.getAttribute("data-id"));
+}
+
+/**
+ * Assert that every plain menu item (rows, Back header, Reset) carries no
+ * checked state and sits outside the radio groups.
+ *
+ * @param root - Element containing the open panel
+ */
+function expectPlainActions(root: HTMLElement): void {
+  const actions = Array.from(root.querySelectorAll('[role="menuitem"]'));
+  expect(actions.length).toBeGreaterThan(0);
+  for (const action of actions) {
+    expect(action.hasAttribute("aria-checked")).toBe(false);
+    expect(action.closest('[role="group"]')).toBeNull();
+  }
+}
+
+/** @returns A promise resolving after the menu's scheduled first-row focus. */
+function nextFrame(): Promise<void> {
+  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+}
+
+/**
+ * Walk an attached, open sub-panel with the arrows and Tab/Shift+Tab, from the
+ * scheduled first-row focus, through a full wrap in both directions.
+ *
+ * @param root - Element containing the open panel
+ * @param labels - Text of each focusable item, in order
+ */
+function expectWrappingOrder(root: HTMLElement, labels: string[]): void {
+  const focused = (): string | null | undefined => {
+    expect(root.contains(document.activeElement)).toBe(true);
+    return document.activeElement?.textContent;
+  };
+  expect(focused()).toBe(labels[0]);
+
+  const keys: [KeyboardEventInit, 1 | -1][] = [
+    [{ key: "ArrowDown" }, 1],
+    [{ key: "ArrowUp" }, -1],
+    [{ key: "Tab" }, 1],
+    [{ key: "Tab", shiftKey: true }, -1],
+  ];
+  for (const [init, step] of keys) {
+    let index = 0;
+    for (let i = 0; i < labels.length; i++) {
+      document.activeElement!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          ...init,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      index = (index + step + labels.length) % labels.length;
+      expect(focused()).toBe(labels[index]);
+    }
+  }
 }
 
 const MOCK_TRACKS: TextTrack[] = [
@@ -473,11 +567,28 @@ describe('SettingsMenu', () => {
       (r) => r.querySelector('.sp-settings-panel__label')?.textContent === 'Speed'
     ) as HTMLElement).click();
 
-    const items = el.querySelectorAll('.sp-settings-panel__item');
-    items.forEach((item) => {
-      expect(item.getAttribute('role')).toBe('menuitem');
-      expect(item.getAttribute('tabindex')).toBe('0');
+    const group = el.querySelector('[role="group"][aria-label="Speed"]');
+    expect(group).not.toBeNull();
+    const radios = Array.from(
+      group!.querySelectorAll('[role="menuitemradio"]'),
+    );
+    expect(radios).toHaveLength(6);
+    radios.forEach((item) => {
+      expect(item.getAttribute("tabindex")).toBe("0");
     });
+    expect(
+      radios.map((item) => [
+        item.getAttribute("data-id"),
+        item.getAttribute("aria-checked"),
+      ]),
+    ).toEqual([
+      ["0.5", "false"],
+      ["0.75", "false"],
+      ["1", "true"],
+      ["1.25", "false"],
+      ["1.5", "false"],
+      ["2", "false"],
+    ]);
   });
 
   // --- Update ---
@@ -1939,6 +2050,134 @@ describe('SettingsMenu - caption style', () => {
 
   afterEach(() => {
     menu.destroy();
+    el.remove();
+  });
+
+  const STYLE_GROUPS: [row: string, field: string, value: string | number][] = [
+    ["Text size", "fontSize", 150],
+    ["Text color", "color", "red"],
+    ["Background color", "backgroundColor", "blue"],
+    ["Background opacity", "backgroundOpacity", 0.25],
+    ["Edge style", "edgeStyle", "raised"],
+    ["Font", "fontFamily", "serif"],
+  ];
+
+  it.each(STYLE_GROUPS)(
+    "announces the viewer choice in the %s group",
+    (row, field, value) => {
+      // An integrator default is in effect, but the viewer has chosen nothing.
+      plugin = createStylePlugin({ [field]: value });
+      mount(plugin);
+      clickRow("Captions");
+      clickRow("Style");
+      clickRow(row);
+
+      expect(checkedIds(el, row)).toEqual(["default"]);
+      expectPlainActions(el);
+
+      // Changed outside the menu, in both directions.
+      plugin.setCaptionStyle({ [field]: value });
+      menu.update();
+      expect(checkedIds(el, row)).toEqual([String(value)]);
+
+      plugin.setCaptionStyle({ [field]: null });
+      menu.update();
+      expect(checkedIds(el, row)).toEqual(["default"]);
+    },
+  );
+
+  it.each(STYLE_GROUPS)(
+    "checks nothing in the %s group for an unmatched override",
+    (row, field) => {
+      plugin.setCaptionStyle({ [field]: "unlisted" });
+      mount(plugin);
+      clickRow("Captions");
+      clickRow("Style");
+      clickRow(row);
+
+      expect(checkedIds(el, row)).toEqual([]);
+    },
+  );
+
+  it("restores the focused row when an external style change rebuilds the group", () => {
+    mount(plugin);
+    document.body.appendChild(el);
+    clickRow("Captions");
+    clickRow("Style");
+    clickRow("Text size");
+    const before = el.querySelector<HTMLElement>(
+      '[role="menuitemradio"][data-id="150"]',
+    )!;
+    before.focus();
+
+    plugin.setCaptionStyle({ fontSize: 200 });
+    menu.update();
+
+    const after = el.querySelector<HTMLElement>(
+      '[role="menuitemradio"][data-id="150"]',
+    )!;
+    expect(after).not.toBe(before);
+    expect(document.activeElement).toBe(after);
+    expect(checkedIds(el, "Text size")).toEqual(["200"]);
+  });
+
+  it("keeps Style, the field rows and Reset as plain actions outside any group", () => {
+    mount(plugin);
+    clickRow("Captions");
+    expect(checkedIds(el, "Captions")).toEqual(["off"]);
+    expectPlainActions(el);
+
+    clickRow("Style");
+    expect(el.querySelector('[role="group"]')).toBeNull();
+    const reset = el.querySelector(
+      '.sp-settings-panel__item[data-id="reset"]',
+    )!;
+    expect(reset.getAttribute("role")).toBe("menuitem");
+    expect(reset.getAttribute("tabindex")).toBe("0");
+    expectPlainActions(el);
+  });
+
+  it.each(["Enter", " "])(
+    "runs Reset once from the keyboard with %j and stays on Caption style",
+    (key) => {
+      plugin.setCaptionStyle({ fontSize: 200 });
+      mount(plugin);
+      document.body.appendChild(el);
+      clickRow("Captions");
+      clickRow("Style");
+      const reset = el.querySelector<HTMLElement>(
+        '.sp-settings-panel__item[data-id="reset"]',
+      )!;
+      reset.focus();
+
+      const event = new KeyboardEvent("keydown", {
+        key,
+        bubbles: true,
+        cancelable: true,
+      });
+      reset.dispatchEvent(event);
+
+      expect(event.defaultPrevented).toBe(true);
+      expect(plugin.resetCaptionStyle).toHaveBeenCalledTimes(1);
+      expect(menu.isMenuOpen()).toBe(true);
+      expect(menu.getPanel()).toBe("caption-style");
+      expect(reset.hasAttribute("aria-checked")).toBe(false);
+    },
+  );
+
+  it("wraps arrows and Tab through the Captions radios and the Style row", async () => {
+    mount(plugin);
+    document.body.appendChild(el);
+    clickRow("Captions");
+    await nextFrame();
+
+    expectWrappingOrder(el, [
+      "Captions",
+      "Off",
+      "English",
+      "Spanish",
+      "StyleDefault",
+    ]);
   });
 
   it('shows a Style row in the Captions panel when the captions plugin exposes setCaptionStyle', () => {
@@ -2154,9 +2393,360 @@ describe('SettingsMenu - caption style', () => {
 
     // Back header, six field rows, Reset.
     expect(el.querySelectorAll('[role="menuitem"]')).toHaveLength(8);
+    expect(el.querySelectorAll('[role="menuitemradio"]')).toHaveLength(0);
 
-    clickRow('Text color');
-    // Back header, Default, eight colours.
-    expect(el.querySelectorAll('[role="menuitem"]')).toHaveLength(10);
+    clickRow("Text color");
+    // Back header, then Default and eight colours.
+    expect(el.querySelectorAll('[role="menuitem"]')).toHaveLength(1);
+    expect(
+      el.querySelectorAll(
+        '[role="group"][aria-label="Text color"] [role="menuitemradio"]',
+      ),
+    ).toHaveLength(9);
   });
+});
+
+describe("SettingsMenu - checked state announcements", () => {
+  const AUDIO = [
+    { id: "audio-0", label: "English", language: "en", active: true },
+    {
+      id: "audio-1",
+      label: "Director Commentary",
+      language: "en",
+      active: false,
+    },
+  ];
+
+  let api: MockPluginAPI;
+  let menu: SettingsMenu | undefined;
+  let el: HTMLElement;
+
+  const gear = (): HTMLButtonElement =>
+    el.querySelector(".sp-settings__btn") as HTMLButtonElement;
+
+  /**
+   * Build an attached menu and open one picker from the main panel.
+   *
+   * @param picker - Main row label
+   * @param state - Player state overrides
+   */
+  const openPicker = (picker: string, state: Record<string, unknown>): void => {
+    api = createMockApi(state);
+    menu = new SettingsMenu(api);
+    el = menu.render();
+    document.body.appendChild(el);
+    gear().click();
+    const row = Array.from(
+      el.querySelectorAll<HTMLElement>(".sp-settings-panel__row"),
+    ).find(
+      (r) =>
+        r.querySelector(".sp-settings-panel__label")?.textContent === picker,
+    );
+    if (!row) throw new Error(`No row labelled ${picker}`);
+    row.click();
+  };
+
+  const radio = (id: string): HTMLElement =>
+    el.querySelector<HTMLElement>(`[role="menuitemradio"][data-id="${id}"]`)!;
+
+  /** Set one state key and let the open menu follow it. */
+  const change = (key: string, value: unknown): void => {
+    api.setState(key, value);
+    menu!.update();
+  };
+
+  afterEach(() => {
+    menu?.destroy();
+    menu = undefined;
+    el?.remove();
+  });
+
+  it.each<[string, Record<string, unknown>, string[]]>([
+    ["no current quality", { currentQuality: null }, ["auto"]],
+    [
+      "the auto id under ABR",
+      { currentQuality: { id: "auto", label: "Auto (720p)" } },
+      ["auto"],
+    ],
+    [
+      "a matching level",
+      { currentQuality: { id: "720p", label: "720p" } },
+      ["720p"],
+    ],
+    ["an unmatched id", { currentQuality: { id: "4k", label: "4k" } }, []],
+  ])("checks the Quality group for %s", (_name, state, expected) => {
+    openPicker("Quality", {
+      qualities: [
+        { ...MOCK_QUALITIES[0], id: "auto", label: "Auto", height: 0 },
+        ...MOCK_QUALITIES,
+      ],
+      ...state,
+    });
+
+    expect(checkedIds(el, "Quality")).toEqual(expected);
+    expect(el.querySelectorAll('[data-id="auto"]')).toHaveLength(1);
+    expect(
+      Array.from(
+        el.querySelectorAll('[role="menuitemradio"]'),
+        (i) => i.textContent,
+      ),
+    ).toEqual(["Auto", "1080p", "720p", "360p"]);
+    expectPlainActions(el);
+  });
+
+  it.each<[string, number | undefined, string[]]>([
+    ["an unset rate", undefined, ["1"]],
+    ["a rate within tolerance", 1.505, ["1.5"]],
+    ["an unmatched rate", 1.1, []],
+  ])(
+    "checks the Speed group for %s, on render and on update",
+    (_name, rate, expected) => {
+      openPicker("Speed", { playbackRate: rate });
+      expect(checkedIds(el, "Speed")).toEqual(expected);
+      expectPlainActions(el);
+
+      change("playbackRate", 2);
+      change("playbackRate", rate);
+      expect(checkedIds(el, "Speed")).toEqual(expected);
+    },
+  );
+
+  it("follows rate changes in both directions in the open Speed panel", () => {
+    openPicker("Speed", {});
+    const normal = radio("1");
+
+    change("playbackRate", 1.5);
+    expect(checkedIds(el, "Speed")).toEqual(["1.5"]);
+    change("playbackRate", 1.1);
+    expect(checkedIds(el, "Speed")).toEqual([]);
+    change("playbackRate", 1);
+    expect(checkedIds(el, "Speed")).toEqual(["1"]);
+    expect(radio("1")).toBe(normal);
+  });
+
+  it.each<[string, TextTrack | null, string[]]>([
+    ["no active track", null, ["off"]],
+    ["an active track", MOCK_TRACKS[1], ["es"]],
+    ["an unmatched id", { ...MOCK_TRACKS[1], id: "fr" }, []],
+  ])("checks the Captions group for %s", (_name, track, expected) => {
+    openPicker("Captions", {
+      textTracks: MOCK_TRACKS,
+      currentTextTrack: track,
+    });
+
+    expect(checkedIds(el, "Captions")).toEqual(expected);
+    expectPlainActions(el);
+  });
+
+  it("follows text track changes in both directions in the open Captions panel", () => {
+    openPicker("Captions", { textTracks: MOCK_TRACKS, currentTextTrack: null });
+    const off = radio("off");
+
+    change("currentTextTrack", MOCK_TRACKS[0]);
+    expect(checkedIds(el, "Captions")).toEqual(["en"]);
+    change("currentTextTrack", { ...MOCK_TRACKS[0], id: "fr" });
+    expect(checkedIds(el, "Captions")).toEqual([]);
+    change("currentTextTrack", null);
+    expect(checkedIds(el, "Captions")).toEqual(["off"]);
+    expect(radio("off")).toBe(off);
+  });
+
+  it.each<[string, (typeof AUDIO)[number] | null, string[]]>([
+    ["an active rendition", AUDIO[1], ["audio-1"]],
+    ["no active rendition", null, []],
+    ["an unmatched id", { ...AUDIO[1], id: "audio-9" }, []],
+  ])("checks the Audio group for %s", (_name, track, expected) => {
+    openPicker("Audio", { audioTracks: AUDIO, currentAudioTrack: track });
+
+    expect(checkedIds(el, "Audio")).toEqual(expected);
+    expectPlainActions(el);
+  });
+
+  it("follows audio changes, including to and from none, in the open Audio panel", () => {
+    openPicker("Audio", { audioTracks: AUDIO, currentAudioTrack: null });
+    const first = radio("audio-0");
+
+    for (const [track, expected] of [
+      [AUDIO[0], ["audio-0"]],
+      [AUDIO[1], ["audio-1"]],
+      [AUDIO[0], ["audio-0"]],
+      [null, []],
+      [AUDIO[1], ["audio-1"]],
+    ] as const) {
+      change("currentAudioTrack", track);
+      expect(checkedIds(el, "Audio")).toEqual(expected);
+    }
+    expect(radio("audio-0")).toBe(first);
+  });
+
+  it("updates checked state on the same Quality rows while the ids are stable", () => {
+    openPicker("Quality", {
+      qualities: MOCK_QUALITIES,
+      currentQuality: { id: "360p", label: "360p" },
+    });
+    // Prime the id-list signature, so later updates do not rebuild the rows.
+    menu!.update();
+    const rows = Array.from(el.querySelectorAll('[role="menuitemradio"]'));
+    const old = radio("360p");
+    const next = radio("720p");
+
+    change("currentQuality", { id: "720p", label: "720p" });
+    expect(radio("360p")).toBe(old);
+    expect(radio("720p")).toBe(next);
+    expect(old.getAttribute("aria-checked")).toBe("false");
+    expect(next.getAttribute("aria-checked")).toBe("true");
+    expect(checkedIds(el, "Quality")).toEqual(["720p"]);
+
+    change("currentQuality", { id: "auto", label: "Auto (360p)" });
+    expect(checkedIds(el, "Quality")).toEqual(["auto"]);
+    expect(el.querySelectorAll('[role="menuitemradio"]')).toHaveLength(
+      rows.length,
+    );
+    rows.forEach((row, i) =>
+      expect(el.querySelectorAll('[role="menuitemradio"]')[i]).toBe(row),
+    );
+  });
+
+  it("rebuilds the Quality rows with the right checked state when the id list changes", () => {
+    openPicker("Quality", {
+      qualities: MOCK_QUALITIES,
+      currentQuality: { id: "720p", label: "720p" },
+    });
+    menu!.update();
+    const old = radio("720p");
+
+    change("qualities", MOCK_QUALITIES.slice(1));
+
+    expect(radio("720p")).not.toBe(old);
+    expect(old.isConnected).toBe(false);
+    expect(checkedIds(el, "Quality")).toEqual(["720p"]);
+    expect(el.querySelectorAll('[role="group"]')).toHaveLength(1);
+  });
+
+  it.each(["Enter", " "])(
+    "activates an attached radio once with %j and returns to the gear",
+    (key) => {
+      openPicker("Speed", {});
+      const item = radio("1.5");
+      item.focus();
+      api.emit.mockClear();
+
+      const event = new KeyboardEvent("keydown", {
+        key,
+        bubbles: true,
+        cancelable: true,
+      });
+      item.dispatchEvent(event);
+
+      expect(event.defaultPrevented).toBe(true);
+      expect(api.emit).toHaveBeenCalledExactlyOnceWith("playback:ratechange", {
+        rate: 1.5,
+      });
+      expect(menu!.isMenuOpen()).toBe(false);
+      expect(document.activeElement).toBe(gear());
+    },
+  );
+
+  it("keeps the gear popup and expanded state", () => {
+    openPicker("Speed", {});
+
+    expect(gear().getAttribute("aria-haspopup")).toBe("true");
+    expect(gear().getAttribute("aria-expanded")).toBe("true");
+    radio("2").click();
+    expect(gear().getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("wraps arrows and Tab through the Speed header and radios in DOM order", async () => {
+    openPicker("Speed", {});
+    await nextFrame();
+
+    expectWrappingOrder(el, [
+      "Speed",
+      "0.5x",
+      "0.75x",
+      "Normal",
+      "1.25x",
+      "1.5x",
+      "2x",
+    ]);
+  });
+});
+
+describe("SettingsMenu - radio keys inside the UI plugin", () => {
+  let plugin: ReturnType<typeof uiPlugin>;
+  let api: MockPluginAPI;
+
+  beforeEach(async () => {
+    // The plugin's document shortcut handler runs alongside the menu's own.
+    api = createMockApi({
+      playing: false,
+      paused: true,
+      ended: false,
+      currentTime: 0,
+      duration: 100,
+      volume: 1,
+      muted: false,
+      live: false,
+      liveEdge: false,
+      fullscreen: false,
+      pip: false,
+      controlsVisible: true,
+      textTracks: [],
+      currentTextTrack: null,
+      chromecastAvailable: false,
+      chromecastActive: false,
+      airplayAvailable: false,
+      airplayActive: false,
+      playbackState: "ready",
+      error: null,
+      buffered: null,
+      seekableRange: null,
+    });
+    document.body.appendChild(api.container);
+    plugin = uiPlugin();
+    await plugin.init(api);
+  });
+
+  afterEach(async () => {
+    await plugin.destroy?.();
+    api.container.remove();
+    document.querySelectorAll("style").forEach((s) => s.remove());
+  });
+
+  it.each(["Enter", " "])(
+    "changes the rate once with %j and leaves playback alone",
+    (key) => {
+      const video = api.container.querySelector("video") as HTMLVideoElement;
+      api.container
+        .querySelector<HTMLButtonElement>(".sp-settings__btn")!
+        .click();
+      Array.from(
+        api.container.querySelectorAll<HTMLElement>(".sp-settings-panel__row"),
+      )
+        .find(
+          (r) =>
+            r.querySelector(".sp-settings-panel__label")?.textContent ===
+            "Speed",
+        )!
+        .click();
+      const item = api.container.querySelector<HTMLElement>(
+        '[role="menuitemradio"][data-id="1.5"]',
+      );
+      expect(item).not.toBeNull();
+      item!.focus();
+      expect(document.activeElement).toBe(item);
+      api.emit.mockClear();
+
+      item!.dispatchEvent(
+        new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }),
+      );
+
+      expect(
+        api.emit.mock.calls.filter((c) => c[0] === "playback:ratechange"),
+      ).toEqual([["playback:ratechange", { rate: 1.5 }]]);
+      expect(video.playbackRate).toBe(1.5);
+      expect(video.play).not.toHaveBeenCalled();
+      expect(video.pause).not.toHaveBeenCalled();
+    },
+  );
 });
