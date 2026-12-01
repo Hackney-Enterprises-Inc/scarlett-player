@@ -738,12 +738,13 @@ export class SettingsMenu implements Control {
 
     const textTracks: TextTrack[] = this.api.getState('textTracks') || [];
     const currentTextTrack: TextTrack | null = this.api.getState('currentTextTrack');
-    const activeId = currentTextTrack?.id || 'off';
+    const activeId = currentTextTrack?.id ?? null;
 
     const group = this.createChoiceGroup("Captions");
 
     // Off option
-    const offItem = this.createChoiceItem("Off", "off", activeId === "off");
+    const offItem = this.createChoiceItem("Off", "off", activeId === null);
+    offItem.setAttribute("data-settings-action", "captions-off");
     offItem.addEventListener('click', (e) => {
       e.preventDefault();
       this.selectCaption(null);
@@ -755,7 +756,7 @@ export class SettingsMenu implements Control {
       const item = this.createChoiceItem(
         track.label,
         track.id,
-        track.id === activeId,
+        activeId !== null && track.id === activeId,
       );
       item.addEventListener('click', (e) => {
         e.preventDefault();
@@ -929,8 +930,13 @@ export class SettingsMenu implements Control {
 
   private updateCaptionsActiveStates(): void {
     const currentTextTrack: TextTrack | null = this.api.getState('currentTextTrack');
-    const activeId = currentTextTrack?.id || 'off';
-    this.updateCheckedStates((id) => id === activeId);
+    const activeId = currentTextTrack?.id ?? null;
+    this.updateCheckedStates((id, item) => {
+      if (item.getAttribute("data-settings-action") === "captions-off") {
+        return activeId === null;
+      }
+      return activeId !== null && id === activeId;
+    });
   }
 
   /**
@@ -1018,11 +1024,13 @@ export class SettingsMenu implements Control {
    *
    * @param isChecked - Whether the choice with this `data-id` is selected
    */
-  private updateCheckedStates(isChecked: (id: string | null) => boolean): void {
+  private updateCheckedStates(
+    isChecked: (id: string | null, item: HTMLElement) => boolean,
+  ): void {
     this.panel
       .querySelectorAll<HTMLElement>('[role="menuitemradio"]')
       .forEach((item) => {
-        this.setChecked(item, isChecked(item.getAttribute("data-id")));
+        this.setChecked(item, isChecked(item.getAttribute("data-id"), item));
       });
   }
 
