@@ -26,7 +26,19 @@ const player = await createPlayer({
 });
 ```
 
-The plugin appends its own element to the player container and injects one `<style>` element generated from the theme. The title comes from the `title` state key and the artwork from `poster`. When the playlist plugin is present, the `playlist:change` event supplies title, artist and artwork for each track.
+The plugin appends its own element to the player container and injects one `<style>` element generated from the theme. The title comes from the `title` state key. When the playlist plugin is present, the `playlist:change` event also updates the title and artist.
+
+### Artwork
+
+The `poster` state key is the only source of track artwork. The tile shows:
+
+1. `poster`, when it is set.
+2. Otherwise `defaultArtwork`, when configured.
+3. Otherwise no image: `full` shows a music icon, while `compact` and `mini` show the plain tile background.
+
+When the playlist plugin selects a track, it writes that track's `artwork` to `poster`, or an empty string when the track has none, so the previous cover is cleared. Removing the selected entry or clearing the queue does not write `poster`, so the artwork stays.
+
+Artwork in a `playlist:change` payload is not read. If your own playlist code emits that event, move the artwork to `poster` state: when it switches tracks, call `player.setPoster(track.artwork || '')`, or `api.setState('poster', track.artwork || '')` from a plugin.
 
 ## Configuration
 
@@ -41,7 +53,7 @@ The plugin appends its own element to the player container and injects one `<sty
 | `showShuffle` | `boolean` | `true` | Shuffle button. `full` only, needs the playlist plugin |
 | `showRepeat` | `boolean` | `true` | Repeat button. `full` only, needs the playlist plugin |
 | `showNavigation` | `boolean` | `true` | Previous and next buttons. `full` and `compact` |
-| `defaultArtwork` | `string` | - | Artwork URL shown until the media supplies a poster |
+| `defaultArtwork` | `string` | - | Artwork URL shown whenever `poster` is empty |
 | `theme` | `AudioUITheme` | see below | Colours, radius and font, merged over the defaults |
 | `classPrefix` | `string` | `'scarlett-audio'` | Prefix for every generated class name |
 
@@ -84,7 +96,7 @@ There are no CSS custom properties. Theme values are written straight into the i
 | Class | Element |
 |---|---|
 | `.scarlett-audio` | Root. Also carries `--full`, `--compact` or `--mini`, and `--hidden` after `hide()` |
-| `.scarlett-audio__artwork` | Artwork tile, with `__artwork-placeholder` when there is no default artwork |
+| `.scarlett-audio__artwork` | Artwork tile. In `full` it also holds `__artwork-placeholder`, the music icon, which is `hidden` unless both `poster` and `defaultArtwork` are empty |
 | `.scarlett-audio__info`, `__title`, `__artist` | Text block |
 | `.scarlett-audio__progress`, `__progress-bar`, `__progress-fill`, `__time` | Seek bar and time labels |
 | `.scarlett-audio__controls`, `__btn`, `__btn--primary`, `__btn--active` | Buttons. `--play`, `--prev`, `--next`, `--shuffle`, `--repeat`, `--volume` name each one |
