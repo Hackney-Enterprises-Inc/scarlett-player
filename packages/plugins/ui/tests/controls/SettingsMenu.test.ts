@@ -2628,6 +2628,48 @@ describe("SettingsMenu - checked state announcements", () => {
     expect(api.emit).toHaveBeenCalledWith("track:text", { trackId: "off" });
   });
 
+  it("checks the empty-id track on first render, not the Off row", () => {
+    const offTrack: TextTrack = {
+      id: "off",
+      label: "Literal off track",
+      language: "en",
+      kind: "subtitles",
+      active: false,
+    };
+    const emptyIdTrack: TextTrack = {
+      id: "",
+      label: "Empty id track",
+      language: "en",
+      kind: "subtitles",
+      active: false,
+    };
+    // The empty-id track is current from the very first render, before any
+    // updateCaptionsActiveStates call: renderCaptionsPanel reads the id with
+    // `?? null`, so `''` stays the active id and the Off row stays unchecked.
+    openPicker("Captions", {
+      textTracks: [offTrack, emptyIdTrack],
+      currentTextTrack: emptyIdTrack,
+    });
+
+    const radios = Array.from(
+      el.querySelectorAll<HTMLElement>('[role="menuitemradio"]'),
+    );
+    const rowFor = (label: string): HTMLElement =>
+      radios.find(
+        (item) => item.querySelector("span")?.textContent === label,
+      )!;
+
+    expect(checkedIds(el, "Captions")).toEqual([""]);
+    expect(rowFor("Off").getAttribute("aria-checked")).toBe("false");
+    expect(rowFor("Literal off track").getAttribute("aria-checked")).toBe(
+      "false",
+    );
+    expect(rowFor("Empty id track").getAttribute("aria-checked")).toBe("true");
+
+    rowFor("Empty id track").click();
+    expect(api.emit).toHaveBeenCalledWith("track:text", { trackId: "" });
+  });
+
   it.each<[string, (typeof AUDIO)[number] | null, string[]]>([
     ["an active rendition", AUDIO[1], ["audio-1"]],
     ["no active rendition", null, []],

@@ -464,6 +464,12 @@ export interface VideoHandlerOptions {
    * side effect of the call.
    */
   reload?: () => NativeReloadContext | null;
+  /**
+   * Invoked when an aborted seek (`seeking` state was `true` while the media
+   * element reports `video.seeking === false`) is silently reconciled to
+   * `false` on `loadedmetadata` or `playing`.
+   */
+  onSeekingReconciled?: () => void;
 }
 
 /**
@@ -560,7 +566,15 @@ export function setupVideoEventHandlers(
   });
 
   // 'playing' fires when playback actually starts (after buffering)
+  const reconcileAbortedSeeking = (): void => {
+    if (!video.seeking && api.getState('seeking')) {
+      api.setState('seeking', false);
+      options?.onSeekingReconciled?.();
+    }
+  };
+
   addHandler('playing', () => {
+    reconcileAbortedSeeking();
     api.setState('playing', true);
     api.setState('paused', false);
     api.setState('waiting', false);
@@ -712,6 +726,7 @@ export function setupVideoEventHandlers(
 
   // Metadata loaded
   addHandler('loadedmetadata', () => {
+    reconcileAbortedSeeking();
     api.setState('duration', video.duration);
   });
 

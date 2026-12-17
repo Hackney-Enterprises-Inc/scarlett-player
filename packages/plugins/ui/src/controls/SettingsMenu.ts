@@ -25,7 +25,7 @@ import type {
   MediaSource,
   QualityLevel,
   TextTrack,
-} from "@scarlett-player/core";
+} from '@scarlett-player/core';
 import type { Control } from './Control';
 import { icons } from '../icons';
 import { createElement, createButton, setAttr } from '../utils';
@@ -673,10 +673,10 @@ export class SettingsMenu implements Control {
     const currentQuality = this.api.getState('currentQuality');
     const activeId = currentQuality?.id || 'auto';
 
-    const group = this.createChoiceGroup("Quality");
+    const group = this.createChoiceGroup('Quality');
 
     // Auto option
-    const autoItem = this.createChoiceItem("Auto", "auto", activeId === "auto");
+    const autoItem = this.createChoiceItem('Auto', 'auto', activeId === 'auto');
     autoItem.addEventListener('click', (e) => {
       e.preventDefault();
       this.selectQuality('auto');
@@ -709,7 +709,7 @@ export class SettingsMenu implements Control {
     this.panel.appendChild(header);
 
     const currentRate = this.api.getState('playbackRate') ?? 1;
-    const group = this.createChoiceGroup("Speed");
+    const group = this.createChoiceGroup('Speed');
 
     for (const opt of SPEED_OPTIONS) {
       const isActive = Math.abs(currentRate - opt.value) < 0.01;
@@ -740,11 +740,11 @@ export class SettingsMenu implements Control {
     const currentTextTrack: TextTrack | null = this.api.getState('currentTextTrack');
     const activeId = currentTextTrack?.id ?? null;
 
-    const group = this.createChoiceGroup("Captions");
+    const group = this.createChoiceGroup('Captions');
 
     // Off option
-    const offItem = this.createChoiceItem("Off", "off", activeId === null);
-    offItem.setAttribute("data-settings-action", "captions-off");
+    const offItem = this.createChoiceItem('Off', 'off', activeId === null);
+    offItem.setAttribute('data-settings-action', 'captions-off');
     offItem.addEventListener('click', (e) => {
       e.preventDefault();
       this.selectCaption(null);
@@ -807,7 +807,7 @@ export class SettingsMenu implements Control {
     }
 
     // An action, not a choice: a plain menu item with no checked state.
-    const resetItem = this.createMenuItem("Reset", "reset");
+    const resetItem = this.createMenuItem('Reset', 'reset');
     resetItem.addEventListener('click', (e) => {
       e.preventDefault();
       this.getCaptionStyleApi()?.resetCaptionStyle();
@@ -842,8 +842,8 @@ export class SettingsMenu implements Control {
     const group = this.createChoiceGroup(def.label);
 
     const defaultItem = this.createChoiceItem(
-      "Default",
-      "default",
+      'Default',
+      'default',
       override === undefined,
     );
     defaultItem.addEventListener('click', (e) => {
@@ -894,7 +894,7 @@ export class SettingsMenu implements Control {
     const currentAudioTrack: AudioTrack | null = this.api.getState('currentAudioTrack');
     const activeId = currentAudioTrack?.id ?? null;
 
-    const group = this.createChoiceGroup("Audio");
+    const group = this.createChoiceGroup('Audio');
 
     for (const track of audioTracks) {
       const item = this.createChoiceItem(
@@ -932,7 +932,7 @@ export class SettingsMenu implements Control {
     const currentTextTrack: TextTrack | null = this.api.getState('currentTextTrack');
     const activeId = currentTextTrack?.id ?? null;
     this.updateCheckedStates((id, item) => {
-      if (item.getAttribute("data-settings-action") === "captions-off") {
+      if (item.getAttribute('data-settings-action') === 'captions-off') {
         return activeId === null;
       }
       return activeId !== null && id === activeId;
@@ -982,9 +982,9 @@ export class SettingsMenu implements Control {
    * @returns The empty group element
    */
   private createChoiceGroup(label: string): HTMLDivElement {
-    const group = createElement("div");
-    group.setAttribute("role", "group");
-    group.setAttribute("aria-label", label);
+    const group = createElement('div');
+    group.setAttribute('role', 'group');
+    group.setAttribute('aria-label', label);
     return group;
   }
 
@@ -1002,7 +1002,7 @@ export class SettingsMenu implements Control {
     checked: boolean,
   ): HTMLDivElement {
     const item = this.createMenuItem(label, dataId);
-    item.setAttribute("role", "menuitemradio");
+    item.setAttribute('role', 'menuitemradio');
     this.setChecked(item, checked);
     return item;
   }
@@ -1015,14 +1015,21 @@ export class SettingsMenu implements Control {
    * @param checked - Whether it is the selected one
    */
   private setChecked(item: HTMLElement, checked: boolean): void {
-    item.classList.toggle("sp-settings-panel__item--active", checked);
-    setAttr(item, "aria-checked", String(checked));
+    item.classList.toggle('sp-settings-panel__item--active', checked);
+    setAttr(item, 'aria-checked', String(checked));
   }
 
   /**
    * Re-apply the checked state of every choice in the open picker, in place.
    *
-   * @param isChecked - Whether the choice with this `data-id` is selected
+   * The callback takes the row's `data-id` (null when the row carries none)
+   * and the row `HTMLElement` itself, so a caller can decide from the row as
+   * well as the id: {@link SettingsMenu.updateCaptionsActiveStates} uses the
+   * row to tell the `Off` action apart from a real track whose id is `'off'`,
+   * which the `data-id` alone cannot.
+   *
+   * @param isChecked - Whether the choice with this `data-id` and row element
+   *   is selected
    */
   private updateCheckedStates(
     isChecked: (id: string | null, item: HTMLElement) => boolean,
@@ -1030,7 +1037,7 @@ export class SettingsMenu implements Control {
     this.panel
       .querySelectorAll<HTMLElement>('[role="menuitemradio"]')
       .forEach((item) => {
-        this.setChecked(item, isChecked(item.getAttribute("data-id"), item));
+        this.setChecked(item, isChecked(item.getAttribute('data-id'), item));
       });
   }
 
@@ -1042,7 +1049,7 @@ export class SettingsMenu implements Control {
    * @returns The item element
    */
   private createMenuItem(label: string, dataId: string): HTMLDivElement {
-    const item = createElement("div", { className: "sp-settings-panel__item" });
+    const item = createElement('div', { className: 'sp-settings-panel__item' });
     item.setAttribute('role', 'menuitem');
     item.setAttribute('tabindex', '0');
     item.setAttribute('data-id', dataId);
@@ -1050,11 +1057,11 @@ export class SettingsMenu implements Control {
     const labelEl = createElement('span');
     labelEl.textContent = label;
 
-    const check = createElement("span", {
-      className: "sp-settings-panel__check",
+    const check = createElement('span', {
+      className: 'sp-settings-panel__check',
     });
     check.innerHTML = icons.checkmark;
-    check.setAttribute("aria-hidden", "true");
+    check.setAttribute('aria-hidden', 'true');
 
     item.appendChild(labelEl);
     item.appendChild(check);
@@ -1099,7 +1106,7 @@ export class SettingsMenu implements Control {
   private updateSpeedActiveStates(): void {
     const currentRate = this.api.getState('playbackRate') ?? 1;
     this.updateCheckedStates(
-      (id) => Math.abs(currentRate - parseFloat(id || "1")) < 0.01,
+      (id) => Math.abs(currentRate - parseFloat(id || '1')) < 0.01,
     );
   }
 

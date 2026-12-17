@@ -23,9 +23,12 @@ export interface CaptionSource {
   /**
    * Select this track once the media loads.
    *
-   * Beats `defaultLanguage`, and applies even with `autoSelect` off. A
-   * viewer's own pick still wins: selection happens once per media, and a
-   * track already showing stands. Mark at most one source.
+   * Beats `defaultLanguage`, and applies even with `autoSelect` off. This is
+   * the initial selection: it happens once per media, and a track already
+   * showing stands. When a native HLS pause release resumes, the default is
+   * shown again if it was still the choice. A viewer's pick or Off, and a
+   * track the browser chose or is showing, take precedence over it. Mark at
+   * most one source.
    */
   default?: boolean;
 }

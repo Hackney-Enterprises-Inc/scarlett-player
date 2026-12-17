@@ -253,13 +253,20 @@ custom endpoint.
 ></div>
 ```
 
+A `default` track in `data-captions` is selected when the media loads, unless
+the browser is already showing one. It is the starting choice only: after that
+the viewer's own pick or Off stands, and so does a track the browser chooses.
+(The embed does not turn on the HLS plugin's native pause release; see the
+captions plugin's README for how a choice is kept across it in players that do.)
+
 ##### Caption style
 
 Viewers can change the caption text size, colour, background, edge and font
 from the settings menu (Captions > Style), and their choice is saved in
 `localStorage` for your origin. The `data-captions-*` style attributes set the
 defaults they start from. A viewer's saved choice beats your default, and your
-default beats the browser's.
+default beats the browser's. Each change saves only the fields it changed, so
+several players on a page keep each other's choices.
 
 ```html
 <div data-scarlett-player

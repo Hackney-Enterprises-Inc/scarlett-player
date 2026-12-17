@@ -165,6 +165,9 @@ const NATIVE_LIVE_TICK_MS = 1000;
 /** Default stalled time before a native live stall is nudged, in milliseconds. */
 const DEFAULT_LIVE_STALL_NUDGE_MS = 4000;
 
+/** One-shot stall-ceiling grace after a seek or metadata re-base, in milliseconds. */
+const STALL_REBASE_GRACE_MS = 1000;
+
 /**
  * Where a native source is in its load, per source.
  *
@@ -407,11 +410,14 @@ export function createHLSPluginWith(
   // and no further attempt can be scheduled against a closed window
   let reconnectExhausted = false;
   let isReconnecting = false;
+  let isRecoveringNative = false;
+  let recoveringNativeSession = 0;
   let isLiveClassified = false;
 
   // Playback stall watchdog: if timeupdate stops advancing while playing,
   // synthesize a recoverable error into the reconnect scheduler.
   let stallWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  let watchdogFastPath = false;
   let lastStallCheckPosition = 0;
   // Stall ceiling: armed at the first stall detection and kept across
   // reconnect attempts (a "successful" reconnect that stalls again must not
@@ -419,6 +425,7 @@ export function createHLSPluginWith(
   // a paused/hidden/offline viewer, a new source, or destroy.
   let stallCeilingTimer: ReturnType<typeof setTimeout> | null = null;
   let stallStartedAt = 0;
+  let stallReconnectAttempts = 0;
   // When the watchdog first saw the player `seeking` in the current unbroken
   // run of checks (0 = not seeking). A seek that never ends is a stall.
   let seekingSince = 0;
@@ -444,6 +451,8 @@ export function createHLSPluginWith(
   let providerSeekActive = false;
   // The element finished a seek since the watchdog's last check
   let seekedSinceCheck = false;
+  // Unpaused wall-time budget consumed by seek-only watchdog resets without real progress
+  let seekOnlyElapsedMs = 0;
   let stallSeekedCleanup: (() => void) | null = null;
   // Wall time the viewer has spent paused, as a monotonic counter (closed
   // intervals plus the open one, see pausedClock()). The stall watchdog and the
@@ -461,10 +470,23 @@ export function createHLSPluginWith(
   let stallStartedPosition = 0;
   /** Removes the ceiling's `seeked` / `loadedmetadata` re-base listeners. */
   let stallCeilingRebaseCleanup: (() => void) | null = null;
+  let stallRebasedAt = 0;
+  let stallRebaseGraceUsed = false;
 
   // Native load phase and play-intent hook (deferred load, pause release)
   let nativePhase: NativeLoadPhase = 'none';
   let removePlayHook: (() => void) | null = null;
+  // Which arming of the play hook is the latest, so work started by an older
+  // one can tell the source was re-armed under it within the same session
+  let playArmId = 0;
+  // A timed pause release of the current source whose reload has not completed
+  // yet. That load's `media:loaded` carries the marker. It outlives the retry
+  // and reconnect teardowns; cleanup() and a terminal failure end it
+  let pauseResumePending = false;
+  // The latest core play command: only it may take back the gate's play flag
+  let playCommandId = 0;
+  // The latest auto-reconnect attempt: only it may mark reconnecting as over
+  let reconnectAttemptId = 0;
   let pauseReleaseTimer: ReturnType<typeof setTimeout> | null = null;
   // Whether this outage's first failed provider reload has been reported on
   // `media:error`. Later failures of the same outage are logged only. Reset
@@ -624,6 +646,7 @@ export function createHLSPluginWith(
    */
   const nudgeNativeLiveStall = (): boolean => {
     if (!video || !isNative || !api?.getState('live')) return false;
+    if (video.seeking || api.getState('seeking')) return false;
     const metrics = readLiveMetrics();
     if (!metrics) return false;
     const target = nativeLiveRejoinTarget(video, metrics);
@@ -636,6 +659,7 @@ export function createHLSPluginWith(
     providerSeekActive = true;
     // Re-based first: the jump is not progress
     lastStallCheckPosition = target;
+    if (stallStartedAt !== 0) stallStartedPosition = target;
     video.currentTime = target;
     return true;
   };
@@ -666,6 +690,9 @@ export function createHLSPluginWith(
       if (metrics.atEdge) return;
       const target = nativeLiveRejoinTarget(media, metrics);
       if (target === undefined) return;
+      providerSeekActive = true;
+      lastStallCheckPosition = target;
+      if (stallStartedAt !== 0) stallStartedPosition = target;
       media.currentTime = target;
     };
     for (const event of events) media.addEventListener(event, rejoin);
@@ -751,6 +778,7 @@ export function createHLSPluginWith(
 
     // Stop the stall watchdog — no point monitoring a pipeline being torn down
     stopStallWatchdog();
+    providerSeekActive = false;
 
     // A pending pause release and a waiting play-intent hook both belong to
     // the pipeline being torn down; whoever tears down re-arms what it needs
@@ -779,8 +807,17 @@ export function createHLSPluginWith(
     errorCount = 0;
     errorWindowStart = 0;
     reloadErrorReported = false;
+    isRecoveringNative = false;
+    recoveringNativeSession = 0;
     nativePhase = 'none';
+    pauseResumePending = false;
     stallCountable = false;
+    stallReconnectAttempts = 0;
+    stallRebasedAt = 0;
+    stallRebaseGraceUsed = false;
+    providerSeekActive = false;
+    seekOnlyElapsedMs = 0;
+    api?.setState('seeking', false);
 
     // Live bookkeeping belongs to the playlist being abandoned. Left behind,
     // the next source (or the other side of a provider switch) inherits the
@@ -806,6 +843,44 @@ export function createHLSPluginWith(
     const volume = api.getState('volume');
     if (muted !== undefined) video.muted = muted;
     if (volume !== undefined) video.volume = volume;
+  };
+
+  /**
+   * Attempt to resume element playback after a provider reload or pipeline switch.
+   *
+   * A reload (`video.load()` or `hls.destroy()`) resets `video.paused = true`
+   * without firing a `pause` event. When the browser refuses the post-reload
+   * `play()`, sync the store to a clean paused/ready state without emitting
+   * `playback:blocked` (reserved for core `playback:play` commands) or a
+   * synthetic `playback:pause`.
+   *
+   * @param session - `loadSession` active when the reload began
+   * @param context - Log prefix identifying which reload site tried to resume
+   * @param media - Optional element override (defaults to active `video`)
+   */
+  const resumePlaybackAfterReload = async (
+    session: number,
+    context: string,
+    media?: HTMLVideoElement | null
+  ): Promise<void> => {
+    const el = media ?? video;
+    if (!el) return;
+    try {
+      await el.play();
+    } catch (err) {
+      if (session !== loadSession || !api) return;
+      const reason = err instanceof Error ? (err.message || err.name) : String(err);
+      api.logger.info(`${context}: resume refused; waiting for the viewer`, { reason });
+      if (el.paused) {
+        api.setState('playing', false);
+        api.setState('paused', true);
+        api.setState('playbackState', stallCountable ? 'paused' : 'ready');
+        api.setState('waiting', false);
+        api.setState('buffering', false);
+        syncPaused(true);
+        onPausedChanged(true);
+      }
+    }
   };
 
   /**
@@ -856,38 +931,40 @@ export function createHLSPluginWith(
   };
 
   /**
-   * Start waiting for a user load carried by its own pipeline load.
+   * Open a user-load ticket before its initial pipeline is attached, so a
+   * synchronous provider switch inside the attach can take it over.
    *
    * @param session - The session the user load started
-   * @param load - The user load's own pipeline load
-   * @returns Resolves with the session that finished the load (the user's own,
-   *          or the switch that took it over), or null when it was superseded
-   *          quietly
-   * @throws Error from the carrying load when it failed on the current
-   *         session, or from the user's own load when a new load or a destroy
-   *         cancelled it before any switch took it over
+   * @returns The ticket and the promise resolving with the session that
+   *          finished the load (the user's own, or the switch that took it
+   *          over), or null when it was superseded quietly
    */
-  const awaitUserLoad = (session: number, load: Promise<void>): Promise<number | null> => {
+  const beginUserLoad = (
+    session: number
+  ): { ticket: UserLoadTicket; promise: Promise<number | null> } => {
+    let settleResolve: (owner: number | null) => void = () => {};
+    let settleReject: (error: unknown) => void = () => {};
     const promise = new Promise<number | null>((resolve, reject) => {
-      const ticket: UserLoadTicket = {
-        session,
-        takenOver: false,
-        done: false,
-        resolve: (owner) => {
-          ticket.done = true;
-          if (pendingUserLoad === ticket) pendingUserLoad = null;
-          resolve(owner);
-        },
-        reject: (error) => {
-          ticket.done = true;
-          if (pendingUserLoad === ticket) pendingUserLoad = null;
-          reject(error);
-        },
-      };
-      pendingUserLoad = ticket;
-      trackUserLoad(ticket, session, load);
+      settleResolve = resolve;
+      settleReject = reject;
     });
-    return promise;
+    const ticket: UserLoadTicket = {
+      session,
+      takenOver: false,
+      done: false,
+      resolve: (owner) => {
+        ticket.done = true;
+        if (pendingUserLoad === ticket) pendingUserLoad = null;
+        settleResolve(owner);
+      },
+      reject: (error) => {
+        ticket.done = true;
+        if (pendingUserLoad === ticket) pendingUserLoad = null;
+        settleReject(error);
+      },
+    };
+    pendingUserLoad = ticket;
+    return { ticket, promise };
   };
 
   /**
@@ -1202,6 +1279,9 @@ export function createHLSPluginWith(
     const detail = buildErrorDetail(error, retriesExhausted);
     if (canAutoReconnect(error) && !reconnectExhausted) {
       detail.reconnecting = true;
+    } else {
+      // Nothing will bring the released source back
+      pauseResumePending = false;
     }
 
     api?.emit('error', {
@@ -1437,6 +1517,9 @@ export function createHLSPluginWith(
     const session = ++loadSession;
     const saved_src = currentSrc;
     const was_live = api?.getState('live') ?? false;
+    const wasPausedBeforeReload = api?.getState('paused') === true;
+    isRecoveringNative = true;
+    recoveringNativeSession = session;
 
     try {
       // Detaches the dead pipeline's video handlers (including the fatal
@@ -1445,6 +1528,7 @@ export function createHLSPluginWith(
       teardownPipeline(new Error('HLS load cancelled: native error recovery'));
 
       api?.setState('playbackState', 'loading');
+      if (session !== loadSession) return;
 
       await loadNative(saved_src, false, {
         phase: 'recovery',
@@ -1459,19 +1543,23 @@ export function createHLSPluginWith(
       if (was_live) {
         rejoinNativeLiveEdge();
       } else if (video && resumePosition > 0) {
+        if (stallStartedAt !== 0) stallStartedPosition = resumePosition;
         video.currentTime = resumePosition;
       }
 
+      // Each write runs listeners that may start something else
       api?.setState('playbackState', 'ready');
+      if (session !== loadSession) return;
       api?.setState('buffering', false);
+      if (session !== loadSession) return;
 
-      try {
-        await video?.play();
-      } catch (e) {
-        // Autoplay policy blocked the resume; the play button still works
-        api?.logger.info('Native error recovery: resume refused; waiting for the viewer', {
-          reason: (e as { name?: unknown } | null)?.name,
-        });
+      const wasPaused = wasPausedBeforeReload || api?.getState('paused') === true;
+      if (!wasPaused) {
+        if (stallCountable) startStallWatchdog();
+        await resumePlaybackAfterReload(session, 'Native error recovery');
+      } else {
+        syncPaused(true);
+        onPausedChanged(true);
       }
     } catch {
       if (session !== loadSession) return;
@@ -1479,6 +1567,10 @@ export function createHLSPluginWith(
       // The reload itself failed: re-enter so the remaining budget is spent
       // and the error goes fatal exactly when it runs out
       handleNativeFatalError(error, resumePosition);
+    } finally {
+      if (recoveringNativeSession === session) {
+        isRecoveringNative = false;
+      }
     }
   };
 
@@ -1524,7 +1616,11 @@ export function createHLSPluginWith(
     initial = false,
     reload?: Pick<NativeReloadContext, 'phase' | 'attempt'>
   ): Promise<void> => {
-    return fetchNative(src, initial, attachNative(src, reload));
+    const session = loadSession;
+    const attachment = attachNative(src, reload);
+    // A listener the attach notified started something else: no fetch
+    if (session !== loadSession) throw new Error('HLS load cancelled');
+    return fetchNative(src, initial, attachment);
   };
 
   /**
@@ -1540,6 +1636,7 @@ export function createHLSPluginWith(
     src: string,
     reload?: Pick<NativeReloadContext, 'phase' | 'attempt'>
   ): NativeAttachment => {
+    const session = loadSession;
     const videoEl = getOrCreateVideo();
     isNative = true;
 
@@ -1559,6 +1656,11 @@ export function createHLSPluginWith(
           reloadErrorReported = true;
           return { phase: reload.phase, attempt: reload.attempt, report };
         },
+        onSeekingReconciled: () => {
+          if (stallStartedAt !== 0) {
+            stallStartedPosition = videoEl.currentTime;
+          }
+        },
       });
     }
 
@@ -1566,8 +1668,10 @@ export function createHLSPluginWith(
     // track lists (where the browser ships them) are the only pre-decode
     // evidence there is. Same source as a previous pipeline keeps its
     // evidence; a new one is reset to `unknown` before its metadata lands.
+    // beginSource() publishes `mediaType`: a listener there may have replaced
+    // this load, and the classifier then belongs to the replacement
     mediaTypeClassifier?.beginSource(src);
-    mediaTypeClassifier?.attach(videoEl);
+    if (session === loadSession) mediaTypeClassifier?.attach(videoEl);
 
     return attachment;
   };
@@ -1688,14 +1792,36 @@ export function createHLSPluginWith(
           previous_cleanup?.();
         };
 
+        // The abort hook is already released, so a listener that replaces
+        // this load cannot reject it: each notification is followed by a
+        // check, and a superseded load rejects here
+        const superseded = (): boolean => {
+          if (session === loadSession && videoEl === video) return false;
+          reject(new Error('HLS load cancelled'));
+          return true;
+        };
+
         api?.setState('source', { src, type: 'application/x-mpegURL' });
-        api?.emit('media:loaded', { src, type: 'application/x-mpegURL' });
+        if (superseded()) return;
+
+        // Consumed before the emit: one release marks one load, whatever a
+        // listener starts from it
+        const resumed = pauseResumePending;
+        pauseResumePending = false;
+        api?.emit('media:loaded', {
+          src,
+          type: 'application/x-mpegURL',
+          ...(resumed ? { reason: 'native-pause-resume' as const } : {}),
+        });
+        if (superseded()) return;
 
         if (retried && playAfterRetry) {
           // Intent survives the retry (see `playAfterRetry`) unless the viewer
           // paused during the backoff. Already past the viewer's tap, so a
           // refusal is the autoplay policy's, not a bug
-          if (api?.getState('paused') !== true) void videoEl.play().catch(() => {});
+          if (api?.getState('paused') !== true) {
+            void resumePlaybackAfterReload(session, 'Native retry resume', videoEl);
+          }
         }
 
         resolve();
@@ -1832,10 +1958,19 @@ export function createHLSPluginWith(
     // video.seekable, which under MSE reports neither the sliding window nor
     // anything resembling wall-clock latency.
     if (api) {
-      cleanupVideoEvents = setupVideoEventHandlers(videoEl, api, readLiveMetrics, playbackGate);
+      cleanupVideoEvents = setupVideoEventHandlers(videoEl, api, readLiveMetrics, playbackGate, {
+        onSeekingReconciled: () => {
+          if (stallStartedAt !== 0) {
+            stallStartedPosition = videoEl.currentTime;
+          }
+        },
+      });
     }
 
     mediaTypeClassifier?.beginSource(src);
+    if (session !== loadSession || !api) {
+      throw new Error('HLS load cancelled');
+    }
     mediaTypeClassifier?.attach(videoEl);
 
     return new Promise((resolve, reject) => {
@@ -1881,6 +2016,12 @@ export function createHLSPluginWith(
           // hls.js knows whether the manifest yielded video before a frame is
           // decoded; that beats waiting for intrinsic dimensions on a phone.
           mediaTypeClassifier?.noteManifestParsed(manifestData);
+          if (!videoEl.seeking && api?.getState('seeking')) {
+            api.setState('seeking', false);
+            if (stallStartedAt !== 0) {
+              stallStartedPosition = videoEl.currentTime;
+            }
+          }
           if (!resolved) {
             resolved = true;
             releaseAbort();
@@ -2022,7 +2163,10 @@ export function createHLSPluginWith(
    *        every other caller (new source, switch, destroy) ends the stall.
    */
   const cancelReconnect = (keepStall = false) => {
-    if (!keepStall) clearStallCeiling();
+    if (!keepStall) {
+      clearStallCeiling();
+      stallReconnectAttempts = 0;
+    }
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -2084,8 +2228,12 @@ export function createHLSPluginWith(
 
   /** Arm the stall ceiling at the first detection of a stall episode. */
   const armStallCeiling = (): void => {
+    if (stallStartedAt !== 0) return;
+    stallReconnectAttempts = 0;
+    stallRebasedAt = 0;
+    stallRebaseGraceUsed = false;
     const ceilingMs = mergedConfig.stallTimeoutMs ?? 0;
-    if (ceilingMs <= 0 || stallStartedAt !== 0) return;
+    if (ceilingMs <= 0) return;
     stallStartedAt = Date.now();
     stallStartedPausedClock = pausedClock();
     stallStartedPosition = video?.currentTime ?? 0;
@@ -2099,6 +2247,7 @@ export function createHLSPluginWith(
     if (media) {
       const rebase = (): void => {
         stallStartedPosition = media.currentTime;
+        stallRebasedAt = Date.now();
       };
       media.addEventListener('seeked', rebase);
       media.addEventListener('loadedmetadata', rebase);
@@ -2109,8 +2258,13 @@ export function createHLSPluginWith(
     }
   };
 
-  /** Disarm the stall ceiling and forget when the current stall began. */
-  const clearStallCeiling = (): void => {
+  /**
+   * Disarm the stall ceiling and forget when the current stall began.
+   *
+   * @param keepAttempts - Keep `stallReconnectAttempts` so post-ceiling
+   *        `error` listeners and `getDiagnostics()` retain the episode's count
+   */
+  const clearStallCeiling = (keepAttempts = false): void => {
     stallCeilingRebaseCleanup?.();
     stallCeilingRebaseCleanup = null;
     if (stallCeilingTimer) {
@@ -2118,6 +2272,11 @@ export function createHLSPluginWith(
       stallCeilingTimer = null;
     }
     stallStartedAt = 0;
+    stallRebasedAt = 0;
+    stallRebaseGraceUsed = false;
+    if (!keepAttempts) {
+      stallReconnectAttempts = 0;
+    }
   };
 
   /**
@@ -2165,7 +2324,15 @@ export function createHLSPluginWith(
     // a check away from seeing it) has or has not noticed yet. End the episode
     // and make sure a watchdog is running. A reconnect in progress re-arms it
     // itself.
-    if (video && !api.getState('seeking') && video.currentTime - stallStartedPosition > 0.5) {
+    if (
+      video &&
+      !isReconnecting &&
+      !isRecoveringNative &&
+      !reconnectTimer &&
+      !video.seeking &&
+      !api.getState('seeking') &&
+      video.currentTime - stallStartedPosition > 0.5
+    ) {
       api.logger.info('Stall ceiling found playback advancing; the stall is over');
       clearStallCeiling();
       if (stallCountable && !isReconnecting && !reconnectTimer) startStallWatchdog();
@@ -2189,7 +2356,22 @@ export function createHLSPluginWith(
       stallStartedAt = Date.now();
       stallStartedPausedClock = pausedClock();
       stallStartedPosition = video?.currentTime ?? 0;
+      stallRebasedAt = 0;
+      stallRebaseGraceUsed = false;
       stallCeilingTimer = setTimeout(onStallCeiling, ceilingMs) as unknown as ReturnType<typeof setTimeout>;
+      return;
+    }
+    if (
+      !isReconnecting &&
+      !isRecoveringNative &&
+      !reconnectTimer &&
+      !stallRebaseGraceUsed &&
+      stallRebasedAt > 0 &&
+      Date.now() - stallRebasedAt < STALL_REBASE_GRACE_MS
+    ) {
+      stallRebaseGraceUsed = true;
+      const graceMs = Math.max(100, STALL_REBASE_GRACE_MS - (Date.now() - stallRebasedAt));
+      stallCeilingTimer = setTimeout(onStallCeiling, graceMs) as unknown as ReturnType<typeof setTimeout>;
       return;
     }
     api.logger.warn(`Playback stalled for ${Math.round(elapsed / 1000)}s, giving up`);
@@ -2203,8 +2385,173 @@ export function createHLSPluginWith(
     loadSession++;
     teardownPipeline(new Error('HLS load cancelled: playback stalled'));
     isReconnecting = false;
-    clearStallCeiling();
-    emitReconnectExhausted(elapsed, mergedConfig.stallTimeoutMs ?? 0, true);
+    isRecoveringNative = false;
+    recoveringNativeSession = 0;
+    if (api.getState('seeking')) {
+      api.setState('seeking', false);
+    }
+    const stallAttempts = Math.max(stallReconnectAttempts, reconnectAttempts);
+    stallReconnectAttempts = stallAttempts;
+    clearStallCeiling(true);
+    emitReconnectExhausted(elapsed, mergedConfig.stallTimeoutMs ?? 0, true, stallAttempts);
+  };
+
+  /**
+   * Compute the stall-watchdog target duration (seconds) and threshold (ms).
+   *
+   * @returns `{ targetDuration, thresholdMs }` for the active pipeline
+   */
+  const getWatchdogThreshold = (): { targetDuration: number; thresholdMs: number } => {
+    const levelTargetDuration =
+      (hls as any)?.targetDuration ??
+      (hls as any)?.levels?.[(hls as any)?.currentLevel]?.details?.targetduration ??
+      0;
+    const targetDuration = Math.max(15, 4 * (levelTargetDuration || 0) || 15);
+    return { targetDuration, thresholdMs: targetDuration * 1000 };
+  };
+
+  /**
+   * Nothing countable now: forget the stalled time and start over.
+   *
+   * @param keepSeekingSince - Leave the run of `seeking` checks alone, so a
+   *        seek that never ends can still be recognised as one
+   */
+  const resetWatchdogClock = (keepSeekingSince = false): void => {
+    stalledMs = 0;
+    nudgedThisStall = false;
+    providerSeekActive = false;
+    lastStallCheckPosition = video?.currentTime ?? 0;
+    if (!keepSeekingSince) seekingSince = 0;
+  };
+
+  /**
+   * Fold elapsed unpaused time since `lastCheckRanAt` into `stalledMs`,
+   * applying the exact suspension, pause, eligibility, seeking, and progress
+   * guards of a watchdog tick.
+   *
+   * Shared by the periodic watchdog `check()` and `unsubLive` (which folds the
+   * pre-transition partial interval against the active `stallCheckIntervalMs`
+   * before re-arming at the new cadence, advancing `lastCheckRanAt` and
+   * `lastCheckPausedClock` so the next tick never double-counts).
+   *
+   * @param thresholdMs - Active stall threshold in milliseconds
+   * @returns Whether stalled time accrued and whether continuous seeking crossed `thresholdMs`
+   */
+  const foldWatchdogGap = (
+    thresholdMs: number
+  ): { countable: boolean; stuckSeeking: boolean } => {
+    if (!video || !api) return { countable: false, stuckSeeking: false };
+
+    // Timers do not run while iOS suspends the page (background, lock, app
+    // switch), but the wall clock does. A check that runs far later than
+    // its interval would read that suspension as a stall of the whole gap
+    // and reload while the network is still coming back. Start the
+    // measurement over instead. The floor keeps a 1 s tick that iOS delayed
+    // by a few seconds from reading as a suspension.
+    const ranAt = Date.now();
+    const sinceLastCheck = ranAt - lastCheckRanAt;
+    const late = sinceLastCheck > Math.max(2 * stallCheckIntervalMs, SUSPEND_GAP_FLOOR_MS);
+    lastCheckRanAt = ranAt;
+    // Paused seconds inside this tick are not stalled seconds
+    const pausedNow = pausedClock();
+    const pausedInTick = pausedNow - lastCheckPausedClock;
+    lastCheckPausedClock = pausedNow;
+    if (late) {
+      api.logger.info('Stall check ran late; page was suspended, not stalled', {
+        sinceLastCheckMs: Math.round(sinceLastCheck),
+      });
+      resetWatchdogClock();
+      seekOnlyElapsedMs = 0;
+      seekedSinceCheck = false;
+      return { countable: false, stuckSeeking: false };
+    }
+
+    // A pause freezes the clock: it adds nothing and resets nothing, so a
+    // viewer's pause/play during a stall does not restart detection. The
+    // position is re-based, because the viewer may have seeked meanwhile.
+    if (api.getState('paused')) {
+      if (providerSeekActive && !api.getState('seeking') && !video.seeking) {
+        providerSeekActive = false;
+      }
+      lastStallCheckPosition = video.currentTime;
+      seekedSinceCheck = false;
+      seekingSince = 0;
+      return { countable: false, stuckSeeking: false };
+    }
+
+    const isSeeking = Boolean(api.getState('seeking'));
+    const eligible = stallCountable && !api.getState('ended') && stallCheckable();
+
+    // A seek that outlives one stall threshold is not a seek any more: with
+    // no segment arriving, hls.js keeps re-seeking to the moving live window
+    // and `currentTime` jumps forward while nothing is shown. Count the
+    // seeking time as stalled time and ignore those jumps.
+    let stuckSeeking = false;
+    if (eligible && isSeeking) {
+      if (seekingSince === 0) seekingSince = ranAt;
+      stuckSeeking = ranAt - seekingSince >= thresholdMs;
+    } else {
+      seekingSince = 0;
+    }
+
+    // A short viewer seek is not meaningful stall evidence. The provider's
+    // own nudge/rejoin is: it is still waiting for the stream to answer.
+    const viewerSeeking = isSeeking && !providerSeekActive;
+    if (!eligible) {
+      // Not in a state where stall detection is meaningful (startup, ended,
+      // hidden, offline). Start over so that time is not counted.
+      resetWatchdogClock(true);
+      seekOnlyElapsedMs = 0;
+      seekedSinceCheck = false;
+      return { countable: false, stuckSeeking: false };
+    }
+
+    const tickStallMs = Math.max(0, sinceLastCheck - pausedInTick);
+    if (viewerSeeking && !stuckSeeking) {
+      if (seekOnlyElapsedMs > 0) {
+        seekOnlyElapsedMs += tickStallMs;
+      }
+      resetWatchdogClock(true);
+      seekedSinceCheck = false;
+      return { countable: false, stuckSeeking: false };
+    }
+
+    const positionDelta = video.currentTime - lastStallCheckPosition;
+    const madeProgress = !stuckSeeking && positionDelta > 0.5;
+
+    // A seek finished since the last check (its jump was re-based by the
+    // `seeked` listener). A viewer's seek ends the stall episode while the
+    // unpaused seek-only budget remains below one stall threshold; repeated
+    // seeks on a frozen stream exhaust that budget and fall through.
+    let didSeekOnlyReset = false;
+    if (seekedSinceCheck) {
+      seekedSinceCheck = false;
+      if (!providerSeekActive && !madeProgress) {
+        if (seekOnlyElapsedMs < thresholdMs) {
+          stalledMs = 0;
+          nudgedThisStall = false;
+        }
+        didSeekOnlyReset = true;
+      }
+    }
+    if (providerSeekActive && !isSeeking) providerSeekActive = false;
+
+    if (madeProgress) {
+      // Making progress: reset the watchdog and the stall ceiling
+      stalledMs = 0;
+      nudgedThisStall = false;
+      providerSeekActive = false;
+      seekOnlyElapsedMs = 0;
+      lastStallCheckPosition = video.currentTime;
+      clearStallCeiling();
+      return { countable: false, stuckSeeking: false };
+    }
+
+    if (didSeekOnlyReset || seekOnlyElapsedMs > 0) {
+      seekOnlyElapsedMs += tickStallMs;
+    }
+    stalledMs += tickStallMs;
+    return { countable: true, stuckSeeking };
   };
 
   /**
@@ -2228,8 +2575,11 @@ export function createHLSPluginWith(
    * edge at `liveStallNudgeMs` of stalled time (once per episode, and the
    * ceiling arms there), and hands off to the reload at 15 s of stalled time.
    * Shared by the hls.js and native pipelines.
+   *
+   * @param preserveClock - Preserve folded stall clocks and baselines across a
+   *        cadence transition (`live` classification or `EXT-X-ENDLIST`)
    */
-  const startStallWatchdog = (): void => {
+  const startStallWatchdog = (preserveClock = false): void => {
     if (!video || stallWatchdogTimer) return;
 
     // Defensive: a hand-off or stop already removed the previous arming's
@@ -2237,29 +2587,31 @@ export function createHLSPluginWith(
     stallSeekedCleanup?.();
     stallSeekedCleanup = null;
 
-    lastStallCheckPosition = video.currentTime;
-    stalledMs = 0;
-    nudgedThisStall = false;
-    providerSeekActive = false;
+    providerSeekActive =
+      providerSeekActive && Boolean(video.seeking || api?.getState('seeking'));
     seekedSinceCheck = false;
-    seekingSince = 0;
+
+    if (!preserveClock) {
+      lastStallCheckPosition = video.currentTime;
+      stalledMs = 0;
+      nudgedThisStall = false;
+      seekOnlyElapsedMs = 0;
+      seekingSince = 0;
+      lastCheckRanAt = Date.now();
+      lastCheckPausedClock = pausedClock();
+    }
 
     // The native live fast path: a 1 s tick, so the nudge and the reload land
     // close to their thresholds. hls.js and native VOD keep the slow cadence
     const fastPath = isNative && api?.getState('live') === true;
+    watchdogFastPath = fastPath;
 
-    const levelTargetDuration =
-      (hls as any)?.targetDuration ??
-      (hls as any)?.levels?.[(hls as any)?.currentLevel]?.details?.targetduration ??
-      0;
-    const targetDuration = Math.max(15, 4 * (levelTargetDuration || 0) || 15);
+    const { targetDuration, thresholdMs } = getWatchdogThreshold();
     // targetDuration is in seconds; setTimeout wants ms, so convert before capping.
     const checkInterval = fastPath
       ? NATIVE_LIVE_TICK_MS
-      : Math.min(targetDuration * 1000, 30000);
+      : Math.min(thresholdMs, 30000);
     stallCheckIntervalMs = checkInterval;
-    lastCheckRanAt = Date.now();
-    lastCheckPausedClock = pausedClock();
 
     // The element's own report that a seek finished. The position is re-based
     // right here, so the jump the seek caused is not read as progress while
@@ -2276,114 +2628,16 @@ export function createHLSPluginWith(
       stallWatchdogTimer = setTimeout(check, checkInterval) as unknown as ReturnType<typeof setTimeout>;
     };
 
-    /**
-     * Nothing countable now: forget the stalled time and start over.
-     *
-     * @param keepSeekingSince - Leave the run of `seeking` checks alone, so a
-     *        seek that never ends can still be recognised as one
-     */
-    const resetClock = (keepSeekingSince = false): void => {
-      stalledMs = 0;
-      nudgedThisStall = false;
-      providerSeekActive = false;
-      lastStallCheckPosition = video?.currentTime ?? 0;
-      if (!keepSeekingSince) seekingSince = 0;
-    };
-
     const check = () => {
       if (!video || !api) return;
 
-      // Timers do not run while iOS suspends the page (background, lock, app
-      // switch), but the wall clock does. A check that runs far later than
-      // its interval would read that suspension as a stall of the whole gap
-      // and reload while the network is still coming back. Start the
-      // measurement over instead. The floor keeps a 1 s tick that iOS delayed
-      // by a few seconds from reading as a suspension.
-      const ranAt = Date.now();
-      const sinceLastCheck = ranAt - lastCheckRanAt;
-      const late = sinceLastCheck > Math.max(2 * checkInterval, SUSPEND_GAP_FLOOR_MS);
-      lastCheckRanAt = ranAt;
-      // Paused seconds inside this tick are not stalled seconds
-      const pausedNow = pausedClock();
-      const pausedInTick = pausedNow - lastCheckPausedClock;
-      lastCheckPausedClock = pausedNow;
-      if (late) {
-        api.logger.info('Stall check ran late; page was suspended, not stalled', {
-          sinceLastCheckMs: Math.round(sinceLastCheck),
-        });
-        resetClock();
-        seekedSinceCheck = false;
+      const { countable, stuckSeeking } = foldWatchdogGap(thresholdMs);
+      if (!countable) {
         schedule();
         return;
       }
 
-      // A pause freezes the clock: it adds nothing and resets nothing, so a
-      // viewer's pause/play during a stall does not restart detection. The
-      // position is re-based, because the viewer may have seeked meanwhile.
-      if (api.getState('paused')) {
-        lastStallCheckPosition = video.currentTime;
-        seekedSinceCheck = false;
-        seekingSince = 0;
-        schedule();
-        return;
-      }
-
-      const isSeeking = api.getState('seeking');
-      const eligible = stallCountable && !api.getState('ended') && stallCheckable();
-
-      // A seek that outlives one stall threshold is not a seek any more: with
-      // no segment arriving, hls.js keeps re-seeking to the moving live window
-      // and `currentTime` jumps forward while nothing is shown. Count the
-      // seeking time as stalled time and ignore those jumps.
-      let stuckSeeking = false;
-      if (eligible && isSeeking) {
-        if (seekingSince === 0) seekingSince = Date.now();
-        stuckSeeking = Date.now() - seekingSince >= targetDuration * 1000;
-      } else {
-        seekingSince = 0;
-      }
-
-      // A short viewer seek is not meaningful stall evidence. The provider's
-      // own nudge is: it is still waiting for the stream to answer.
-      const viewerSeeking = isSeeking && !providerSeekActive;
-      if (!eligible || (viewerSeeking && !stuckSeeking)) {
-        // Not in a state where stall detection is meaningful (startup, ended,
-        // hidden, offline, mid-seek). Start over so that time is not counted.
-        resetClock(true);
-        seekedSinceCheck = false;
-        schedule();
-        return;
-      }
-
-      // A seek finished since the last check (its jump was re-based by the
-      // `seeked` listener). A viewer's seek also ends the stall episode it
-      // interrupted (a new position, a fresh clock); the nudge's own seek
-      // does not.
-      if (seekedSinceCheck) {
-        seekedSinceCheck = false;
-        if (!providerSeekActive) {
-          stalledMs = 0;
-          nudgedThisStall = false;
-        }
-      }
-      if (providerSeekActive && !isSeeking) providerSeekActive = false;
-
-      const positionDelta = video.currentTime - lastStallCheckPosition;
-
-      if (!stuckSeeking && positionDelta > 0.5) {
-        // Making progress: reset the watchdog and the stall ceiling
-        stalledMs = 0;
-        nudgedThisStall = false;
-        providerSeekActive = false;
-        lastStallCheckPosition = video.currentTime;
-        clearStallCeiling();
-        schedule();
-        return;
-      }
-
-      stalledMs += Math.max(0, sinceLastCheck - pausedInTick);
       const elapsed = stuckSeeking ? Date.now() - seekingSince : stalledMs;
-      const thresholdMs = targetDuration * 1000;
       // The legacy cadence compares strictly (its first check lands exactly on
       // the threshold); the 1 s tick compares inclusively so it lands on it
       const overThreshold = fastPath ? elapsed >= thresholdMs : elapsed > thresholdMs;
@@ -2405,6 +2659,7 @@ export function createHLSPluginWith(
         stalledMs = 0;
         nudgedThisStall = false;
         providerSeekActive = false;
+        seekOnlyElapsedMs = 0;
         const stallError: HLSError = {
           type: 'network',
           details: 'Playback stalled — no data received',
@@ -2442,6 +2697,7 @@ export function createHLSPluginWith(
     }
     stallSeekedCleanup?.();
     stallSeekedCleanup = null;
+    watchdogFastPath = false;
   };
 
   /**
@@ -2462,12 +2718,20 @@ export function createHLSPluginWith(
    * @param stalled - True when the stall ceiling (`stallTimeoutMs`) ended it
    *        rather than the reconnect window; the fatal error then carries
    *        `detail.stalled: true`
+   * @param attemptsOverride - Optional episode reconnect count preserved across
+   *        `cancelReconnect(true)` when the stall ceiling closes the episode
    */
-  const emitReconnectExhausted = (elapsedMs: number, windowMs: number, stalled = false) => {
+  const emitReconnectExhausted = (
+    elapsedMs: number,
+    windowMs: number,
+    stalled = false,
+    attemptsOverride?: number
+  ) => {
     if (reconnectExhausted) return;
     reconnectExhausted = true;
+    pauseResumePending = false;
 
-    const attempts = reconnectAttempts;
+    const attempts = attemptsOverride ?? reconnectAttempts;
     const trigger = reconnectTriggerError;
 
     api?.emit('error:reconnect-exhausted', { attempts, elapsedMs, windowMs });
@@ -2640,8 +2904,11 @@ export function createHLSPluginWith(
     // New pipeline session: continuations from the dead one must bail, and
     // this attempt itself must bail if a user load or destroy supersedes it
     const session = ++loadSession;
+    const attempt_id = ++reconnectAttemptId;
+    const superseded = (): boolean => session !== loadSession;
 
     reconnectAttempts++;
+    if (stallStartedAt !== 0) stallReconnectAttempts++;
     const saved_src = currentSrc;
     const was_live = api.getState('live');
     const was_native = isNative;
@@ -2665,6 +2932,7 @@ export function createHLSPluginWith(
 
       currentSrc = saved_src;
       api.setState('playbackState', 'loading');
+      if (superseded()) return;
 
       if (was_native && loader.supportsNativeHLS()) {
         // A paused viewer on a deferred or released native source is not
@@ -2679,13 +2947,17 @@ export function createHLSPluginWith(
           api.getState('paused') &&
           (was_idle || (mergedConfig.autoStartLoad === false && was_live))
         ) {
-          releaseNativeSource(saved_src);
+          if (!releaseNativeSource(saved_src, () => !superseded())) return;
           api.setState('playbackState', 'ready');
-          api.setState('buffering', false);
+          if (superseded()) return;
+          // A play from that write has started the fetch and owns `buffering`
+          if (nativePhase !== 'loading') api.setState('buffering', false);
+          if (superseded()) return;
           api.emit('error:recovered', {
             attempt: reconnectAttempts,
             elapsedMs: Date.now() - reconnectWindowStart,
           });
+          if (superseded()) return;
           api.logger.info('Auto-reconnect: viewer is paused; the next play loads the source');
           cancelReconnect();
           return;
@@ -2705,6 +2977,7 @@ export function createHLSPluginWith(
       if (was_live) {
         rejoinNativeLiveEdge();
       } else if (video && resume_position > 0) {
+        if (stallStartedAt !== 0) stallStartedPosition = resume_position;
         video.currentTime = resume_position;
       }
 
@@ -2715,13 +2988,16 @@ export function createHLSPluginWith(
       applyAudioState();
 
       api.setState('playbackState', 'ready');
+      if (superseded()) return;
       api.setState('buffering', false);
+      if (superseded()) return;
       // Emitted before cancelReconnect(), which resets the bookkeeping the
       // payload reports
       api.emit('error:recovered', {
         attempt: reconnectAttempts,
         elapsedMs: Date.now() - reconnectWindowStart,
       });
+      if (superseded()) return;
       api.logger.info('Auto-reconnect succeeded');
       cancelReconnect(true);
 
@@ -2734,19 +3010,12 @@ export function createHLSPluginWith(
       // source's first `playing`, and a stalled element never fires another
       if (!wasPaused) startStallWatchdog();
       if (!wasPaused) {
-        try {
-          await video?.play();
-        } catch (e) {
-          // Autoplay policy blocked the resume; the play button now works
-          // reliably, so the viewer is one click away
-          api.logger.info('Auto-reconnect: resume refused; waiting for the viewer', {
-            reason: (e as { name?: unknown } | null)?.name,
-          });
-        }
+        await resumePlaybackAfterReload(session, 'Auto-reconnect resume');
       } else {
         api.logger.info('Stream reconnected while paused; maintaining pause at live edge');
         // The reload tore down the pause-release timer: a pause that outlasts
         // the reconnect still releases the source
+        syncPaused(true);
         onPausedChanged(true);
       }
     } catch {
@@ -2755,7 +3024,8 @@ export function createHLSPluginWith(
       api?.logger.warn(`Auto-reconnect attempt ${reconnectAttempts} failed`);
       scheduleReconnectAttempt();
     } finally {
-      isReconnecting = false;
+      // An older attempt unwinding must leave a newer one marked as running
+      if (attempt_id === reconnectAttemptId) isReconnecting = false;
     }
   };
 
@@ -2781,18 +3051,32 @@ export function createHLSPluginWith(
    *
    * The wrapper removes itself on the first call, from `teardownPipeline()`
    * (so `cleanup()` and `destroy()` restore the element), and a host-supplied
-   * element comes back with no own `play` property it did not have. A call
-   * from a superseded session only unhooks.
+   * element comes back with no own `play` property it did not have.
    *
-   * @param start - Begins the fetch; runs at most once, inside the play call
+   * A host wrapper or a captured reference can still call a retired wrapper. It
+   * owns nothing once it has run, been removed, or been outlived by its load
+   * session or element, even when the host's wrapper keeps it installed: it
+   * then only forwards to the `play` it captured, with the caller's receiver
+   * and arguments, and returns that result unchanged.
+   *
+   * When `start` is superseded from inside the call (a listener it notified
+   * loaded, switched or destroyed), the captured `play` is not called and the
+   * returned promise rejects with `AbortError`, as an interrupted native play
+   * does. Whatever replaced the source keeps its own hook and state.
+   *
+   * @param start - Begins the fetch; runs at most once, inside the play call.
+   *        `owned` answers whether this play's work is still the current one
    */
-  const armPlayIntent = (start: () => void): void => {
+  const armPlayIntent = (start: (owned: () => boolean) => void): void => {
     removePlayHook?.();
     const el = video;
     if (!el) return;
     const session = loadSession;
+    const arm = ++playArmId;
     const hadOwnPlay = Object.prototype.hasOwnProperty.call(el, 'play');
     const prior = el.play;
+    const owned = (): boolean =>
+      api !== null && session === loadSession && el === video && arm === playArmId;
 
     const remove = (): void => {
       if (removePlayHook === remove) removePlayHook = null;
@@ -2802,8 +3086,16 @@ export function createHLSPluginWith(
       else delete (el as { play?: unknown }).play;
     };
     const wrapper = function (this: unknown, ...args: []): Promise<void> {
+      if (removePlayHook !== remove || !owned()) {
+        return prior.apply(this as HTMLVideoElement, args);
+      }
       remove();
-      if (session === loadSession && api) start();
+      start(owned);
+      if (!owned()) {
+        return Promise.reject(
+          new DOMException('HLS play cancelled: the source was replaced', 'AbortError')
+        );
+      }
       return prior.apply(el, args);
     };
 
@@ -2825,12 +3117,20 @@ export function createHLSPluginWith(
    *
    * @param src - Source URL
    * @param resume - Whether this resumes a released source
+   * @param owned - Whether the caller's work is still current. Asked again
+   *        after every call that runs listeners synchronously
    * @param attached - The attachment made at deferral, when there is one
    */
-  const beginNativeFetch = (src: string, resume: boolean, attached?: NativeAttachment): void => {
-    if (!api || src !== currentSrc) return;
+  const beginNativeFetch = (
+    src: string,
+    resume: boolean,
+    owned: () => boolean,
+    attached?: NativeAttachment
+  ): void => {
+    if (!api || !owned() || src !== currentSrc) return;
     const session = loadSession;
     const attachment = attached ?? attachNative(src, resume ? { phase: 'resume', attempt: 1 } : undefined);
+    if (!owned()) return;
 
     if (!resume) {
       fetchNative(src, true, attachment, true).catch(() => {
@@ -2840,14 +3140,18 @@ export function createHLSPluginWith(
     }
 
     api.setState('playbackState', 'loading');
+    if (!owned()) return;
     api.setState('buffering', true);
+    if (!owned()) return;
     fetchNative(src, false, attachment).then(
       () => {
-        if (session !== loadSession || !api) return;
+        if (!api || !owned()) return;
         applyAudioState();
         rejoinNativeLiveEdge();
         api.setState('playbackState', 'ready');
+        if (!api || !owned()) return;
         api.setState('buffering', false);
+        if (!api || !owned()) return;
         // The fetch tore down the pause-release timer: a viewer who paused
         // while it loaded still gets the release
         if (api.getState('paused')) onPausedChanged(true);
@@ -2890,20 +3194,35 @@ export function createHLSPluginWith(
    * `playing`.
    *
    * @param src - Source URL the next play fetches again
+   * @param callerOwns - Whether the caller's work is still current. Asked,
+   *        with the element and play arm captured here, after every call that
+   *        can run other code synchronously
+   * @returns False when the release was superseded; it then wrote nothing
+   *          more, so the replacement keeps its timers, phase and play hook
    */
-  const releaseNativeSource = (src: string): void => {
+  const releaseNativeSource = (src: string, callerOwns: () => boolean): boolean => {
     const el = video;
-    if (!el || !api) return;
+    if (!el || !api) return false;
+    const arm = playArmId;
+    const owned = (): boolean => api !== null && el === video && arm === playArmId && callerOwns();
     teardownPipeline(new Error('HLS load cancelled: native source released'));
+    if (!owned()) return false;
     el.removeAttribute('src');
     el.load();
+    // A load, switch or destroy can run inside load()
+    if (!owned()) return false;
+    if (!el.seeking && api.getState('seeking')) {
+      api.setState('seeking', false);
+      if (!owned()) return false;
+    }
     clearStallCeiling();
     stallCountable = false;
 
     // A source that never loaded is fetched like a first load, not a resume
     const resume = hasPlayedContent;
     nativePhase = resume ? 'released' : 'deferred';
-    armPlayIntent(() => beginNativeFetch(src, resume));
+    armPlayIntent((owns) => beginNativeFetch(src, resume, owns));
+    return true;
   };
 
   /**
@@ -2916,9 +3235,11 @@ export function createHLSPluginWith(
    * previous source still attached to a reused element.
    *
    * @param src - Source URL
-   * @returns A resolved promise
+   * @returns A resolved promise, or a rejected one when a listener the attach
+   *          notified replaced this load, which then arms nothing
    */
   const deferNativeLoad = (src: string): Promise<void> => {
+    const session = loadSession;
     const el = getOrCreateVideo();
     el.preload = 'none';
     // A previous source may still be attached (loaded, then replaced by this
@@ -2927,10 +3248,16 @@ export function createHLSPluginWith(
     if (el.getAttribute('src') !== null) {
       el.removeAttribute('src');
       el.load();
+      if (session !== loadSession || !api) {
+        return Promise.reject(new Error('HLS load cancelled'));
+      }
     }
     const attachment = attachNative(src);
+    if (session !== loadSession || !api) {
+      return Promise.reject(new Error('HLS load cancelled'));
+    }
     nativePhase = 'deferred';
-    armPlayIntent(() => beginNativeFetch(src, false, attachment));
+    armPlayIntent((owned) => beginNativeFetch(src, false, owned, attachment));
     return Promise.resolve();
   };
 
@@ -2954,7 +3281,10 @@ export function createHLSPluginWith(
       if (session !== loadSession || !isNative || nativePhase !== 'loaded') return;
       if (!api?.getState('paused') || !api.getState('live') || !currentSrc) return;
       api.logger.info('Native live source paused; releasing it', { afterMs: releaseMs });
-      releaseNativeSource(currentSrc);
+      // Recorded here, not in releaseNativeSource(): a reconnect releases too,
+      // and only this timed release marks the load that resumes it
+      pauseResumePending = true;
+      releaseNativeSource(currentSrc, () => session === loadSession);
     }, releaseMs);
   };
 
@@ -3006,13 +3336,26 @@ export function createHLSPluginWith(
       // (The play guard also prevents recursing when the command was itself
       // triggered by an element event.)
       const unsubPlay = api.on('playback:play', async () => {
-        if (!video) return;
-        if (!video.paused) return;
+        const el = video;
+        if (!el) return;
+        if (!el.paused) return;
+        const session = loadSession;
+        // Replaced before the flag is armed, so an older command's failure
+        // cannot take back a newer one's
+        const command = ++playCommandId;
         try {
+          // Armed before the call: `playing` can arrive inside it
           playbackGate.corePlayRequested = true;
-          await video.play();
+          await el.play();
         } catch (e) {
-          playbackGate.corePlayRequested = false;
+          // By command, not by load session: a provider switch keeps the gate,
+          // and a flag left standing would swallow the viewer's next start
+          if (command === playCommandId && playbackGate.corePlayRequested) {
+            playbackGate.corePlayRequested = false;
+          }
+          // The failure of a play aimed at a replaced pipeline or element,
+          // including a cancelled stale start, is nothing to report
+          if (session !== loadSession || el !== video) return;
           const name = (e as { name?: unknown } | null)?.name;
           if (name === 'NotAllowedError') {
             // The autoplay policy, not a fault: the element stays paused and
@@ -3054,6 +3397,7 @@ export function createHLSPluginWith(
       const unsubSeek = api.on('playback:seeking', ({ time }: { time: number }) => {
         if (!video) return;
         if (!Number.isFinite(time)) return;
+        providerSeekActive = false;
         // Every seek source ends here (progress bar, keyboard, player.seek(),
         // seekToLive()), so this is the one place the live clamp protects all.
         video.currentTime = safeSeekTarget(time);
@@ -3175,6 +3519,17 @@ export function createHLSPluginWith(
       const unsubLive = api.subscribeToState((event) => {
         if (event.key === 'live') {
           isLiveClassified = true;
+          if (isNative && stallWatchdogTimer) {
+            if (
+              (event.value === true && !watchdogFastPath) ||
+              (event.value === false && watchdogFastPath)
+            ) {
+              const { thresholdMs } = getWatchdogThreshold();
+              foldWatchdogGap(thresholdMs);
+              stopStallWatchdog();
+              startStallWatchdog(true);
+            }
+          }
         }
       });
 
@@ -3299,20 +3654,16 @@ export function createHLSPluginWith(
 
       // Update state
       api.setState('playbackState', 'loading');
+      if (session !== loadSession || !api) throw new Error('HLS load cancelled');
       api.setState('buffering', true);
+      if (session !== loadSession || !api) throw new Error('HLS load cancelled');
 
       // Force native HLS when AirPlay is active (required for wireless playback)
-      let load: Promise<void>;
-      if (api.getState('airplayActive') && loader.supportsNativeHLS()) {
-        api.logger.info('Using native HLS (AirPlay active)');
-        load = mergedConfig.autoStartLoad === false ? deferNativeLoad(src) : loadNative(src, true);
-      } else if (loader.isHlsJsSupported()) {
-        api.logger.info(`Using ${variant.engineLabel} for HLS playback`);
-        load = loadWithHlsJs(src);
-      } else if (loader.supportsNativeHLS()) {
-        api.logger.info('Using native HLS playback (hls.js not supported)');
-        load = mergedConfig.autoStartLoad === false ? deferNativeLoad(src) : loadNative(src, true);
-      } else {
+      const useAirPlayNative = Boolean(api.getState('airplayActive')) && loader.supportsNativeHLS();
+      const useHlsJs = !useAirPlayNative && loader.isHlsJsSupported();
+      const useNativeFallback = !useAirPlayNative && !useHlsJs && loader.supportsNativeHLS();
+
+      if (!useAirPlayNative && !useHlsJs && !useNativeFallback) {
         const probes = loader.describeSupport();
         const message = `HLS playback not supported in this browser (${summarizeSupport(probes)})`;
 
@@ -3332,17 +3683,37 @@ export function createHLSPluginWith(
         throw new Error(message);
       }
 
+      // Open the user-load ticket before attaching any pipeline, so a
+      // synchronous provider switch inside the attach takes it over rather than
+      // running with no pending user load.
+      const { ticket, promise } = beginUserLoad(session);
+
+      let load: Promise<void>;
+      if (useAirPlayNative) {
+        api.logger.info('Using native HLS (AirPlay active)');
+        load = mergedConfig.autoStartLoad === false ? deferNativeLoad(src) : loadNative(src, true);
+      } else if (useHlsJs) {
+        api.logger.info(`Using ${variant.engineLabel} for HLS playback`);
+        load = loadWithHlsJs(src);
+      } else {
+        api.logger.info('Using native HLS playback (hls.js not supported)');
+        load = mergedConfig.autoStartLoad === false ? deferNativeLoad(src) : loadNative(src, true);
+      }
+
+      trackUserLoad(ticket, session, load);
+
       // A provider switch during the load takes it over rather than failing
       // it. Ownership is checked again right here, after the await: a new
       // load or a destroy between the load settling and this continuation
       // must not get this load's audio state and `ready`.
-      const owner = await awaitUserLoad(session, load);
+      const owner = await promise;
       if (owner === null || owner !== loadSession || !api) return;
 
       // Before autoplay, for muted autoplay to work
       applyAudioState();
 
       api.setState('playbackState', 'ready');
+      if (owner !== loadSession || !api) return;
       api.setState('buffering', false);
     },
 
@@ -3493,7 +3864,9 @@ export function createHLSPluginWith(
             takes_over,
             takes_over ? undefined : { phase: 'switch', attempt: 1 }
           );
-      takeOverUserLoad(session, load);
+      // Not when a listener the attach notified has already superseded this
+      // switch: a pending user load would then be the replacement's
+      if (session === loadSession) takeOverUserLoad(session, load);
       await load;
 
       // Superseded mid-switch by a newer load or destroy
@@ -3510,11 +3883,9 @@ export function createHLSPluginWith(
 
       // Resume if was playing
       if (wasPlaying && video) {
-        try {
-          await video.play();
-        } catch (e) {
-          api?.logger.info('Could not auto-resume after switch', { reason: (e as { name?: unknown } | null)?.name });
-        }
+        stallCountable = true;
+        startStallWatchdog();
+        await resumePlaybackAfterReload(session, 'Switch to native resume');
       }
 
       api?.logger.info('Switched to native HLS');
@@ -3566,7 +3937,7 @@ export function createHLSPluginWith(
 
       // Load with hls.js
       const load = loadWithHlsJs(savedSrc);
-      takeOverUserLoad(session, load);
+      if (session === loadSession) takeOverUserLoad(session, load);
       await load;
 
       // Superseded mid-switch by a newer load or destroy
@@ -3579,11 +3950,9 @@ export function createHLSPluginWith(
 
       // Resume if was playing
       if (wasPlaying && video) {
-        try {
-          await video.play();
-        } catch (e) {
-          api?.logger.info('Could not auto-resume after switch', { reason: (e as { name?: unknown } | null)?.name });
-        }
+        stallCountable = true;
+        startStallWatchdog();
+        await resumePlaybackAfterReload(session, 'Switch to hls.js resume');
       }
 
       api?.logger.info('Switched to hls.js');
@@ -3663,7 +4032,7 @@ export function createHLSPluginWith(
         retryCount: (networkRetryCount || 0) + (mediaRetryCount || 0),
         networkRetryCount: networkRetryCount || 0,
         mediaRetryCount: mediaRetryCount || 0,
-        reconnectAttempts: reconnectAttempts || 0,
+        reconnectAttempts: Math.max(reconnectAttempts || 0, stallReconnectAttempts || 0),
         isReconnecting: Boolean(isReconnecting),
         readyState: currentVideo ? currentVideo.readyState : null,
         networkState: currentVideo ? currentVideo.networkState : null,

@@ -20,7 +20,9 @@ import type { IPluginAPI, PluginType, TextTrack as ScarlettTextTrack } from '@sc
 import type { CaptionsPlugin, CaptionsPluginConfig, CaptionSource } from './types';
 import {
   DEFAULT_STYLE_STORAGE_KEY,
+  applyStylePatch,
   buildCueCss,
+  editStoredStyle,
   isCaptionStyleKey,
   readStoredStyle,
   sanitizeCaptionStyle,
@@ -151,8 +153,72 @@ const HLS_SUBTITLE_TRACK_SWITCH = 'hlsSubtitleTrackSwitch';
 /** Only used when the HLS instance isn't reachable yet at media:loaded. */
 const HLS_INSTANCE_RETRY_MS = 500;
 
+/** `HTMLMediaElement.HAVE_METADATA`. */
+const HAVE_METADATA = 1;
+
+/**
+ * What a standing caption choice names: nothing, a configured source (which
+ * survives its `<track>` element being rebuilt), or a track the browser owns
+ * (which lasts only as long as that object).
+ */
+type ChoiceTarget =
+  | { kind: 'off' }
+  | { kind: 'source'; source: CaptionSource }
+  | { kind: 'track'; track: globalThis.TextTrack };
+
+/**
+ * The standing choice for the current media, and who made it: the viewer
+ * through `track:text`, the browser (its own menu or an automatic show), or
+ * this plugin applying the configured default.
+ */
+interface CaptionChoice {
+  owner: 'viewer' | 'browser' | 'default';
+  target: ChoiceTarget;
+}
+
+/** The showing tracks of a loaded, undisturbed element, to compare a change to. */
+interface ShowingBaseline {
+  list: TextTrackList;
+  resource: string;
+  showing: globalThis.TextTrack[];
+}
+
+/** The subtitle and caption tracks of an element, with their state ids. */
+function captionTracks(video: HTMLVideoElement): Array<{ track: globalThis.TextTrack; id: string }> {
+  const tracks: Array<{ track: globalThis.TextTrack; id: string }> = [];
+  for (let i = 0; i < video.textTracks.length; i++) {
+    const track = video.textTracks[i];
+    // Only subtitles/captions (skip chapters, metadata, etc.)
+    if (track.kind !== 'subtitles' && track.kind !== 'captions') continue;
+    tracks.push({ track, id: `track-${i}` });
+  }
+  return tracks;
+}
+
+/** The caption tracks that are showing. */
+function showingTracks(video: HTMLVideoElement): globalThis.TextTrack[] {
+  return captionTracks(video)
+    .map(({ track }) => track)
+    .filter((track) => track.mode === 'showing');
+}
+
+/** The URL the element is playing, or an empty string when it has none. */
+function resourceOf(video: HTMLVideoElement): string {
+  return video.getAttribute('src') || video.currentSrc || '';
+}
+
+/** Whether the element has a source and its metadata, so its modes mean something. */
+function isSettled(video: HTMLVideoElement): boolean {
+  return resourceOf(video) !== '' && video.readyState >= HAVE_METADATA;
+}
+
 /**
  * Create a Captions Plugin instance.
+ *
+ * Each `media:loaded` sets the tracks up afresh and applies the configured
+ * default. The exception is a load marked `reason: 'native-pause-resume'` for
+ * the source and element already attached: the configured `<track>` elements
+ * are kept or repaired, and the viewer's choice (or Off) is applied again.
  *
  * Besides managing tracks, the plugin styles the cue text. When a `style` is
  * configured or the viewer saved one, `init` adds a `<style>` inside the
@@ -190,20 +256,55 @@ const HLS_INSTANCE_RETRY_MS = 500;
 export function createCaptionsPlugin(config: CaptionsPluginConfig = {}): CaptionsPlugin {
   let api: IPluginAPI | null = null;
   let video: HTMLVideoElement | null = null;
-  let addedTrackElements: HTMLTrackElement[] = [];
   /**
-   * The `<track>` element added for the source the host marked `default`.
+   * The `<track>` elements added for configured sources.
    *
-   * Held so selection can find that source through its own TextTrack object
-   * instead of by language and label, which do not identify it.
+   * A source is found again through its element's own TextTrack object:
+   * language and label do not identify it, and indexes move.
    */
-  let defaultTrackElement: HTMLTrackElement | null = null;
+  let externalTracks: Array<{ source: CaptionSource; element: HTMLTrackElement }> = [];
   let hlsSubtitleHandler: ((...args: unknown[]) => void) | null = null;
   let hlsSubtitleSwitchHandler: ((...args: unknown[]) => void) | null = null;
-  let observedTextTracks: TextTrackList | null = null;
+  /** Removes the element and TextTrackList listeners of this attachment. */
+  let stopObserving: (() => void) | null = null;
   let hlsRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let hlsRetryUsed = false;
   let hasAutoSelected = false;
+
+  /** What `media:loaded` last attached to, to match a resume against it. */
+  let loadedSrc: string | null = null;
+  let loadedVideo: HTMLVideoElement | null = null;
+  /** The list and resource pinned at `media:loaded`, to detect an unmarked swap. */
+  let attachedList: TextTrackList | null = null;
+  let attachedResource = '';
+
+  let choice: CaptionChoice | null = null;
+  let baseline: ShowingBaseline | null = null;
+  /** The element was reset: no baseline, and no inference, until the next load. */
+  let awaitingLoad = false;
+  /** Every caption track already seen for this media. */
+  let knownTracks = new WeakSet<globalThis.TextTrack>();
+  /**
+   * Tracks first discovered while the element was reset or while a marked
+   * resume is being reconciled.
+   */
+  let lateTracks = new WeakSet<globalThis.TextTrack>();
+  /**
+   * Tracks already shown for this media through a reached owned assignment or
+   * on an eligible settled source.
+   */
+  let shownTracks = new WeakSet<globalThis.TextTrack>();
+  /**
+   * A marked native pause resume attached this media. Only that is evidence
+   * the browser is rebuilding tracks; it lasts until the next fresh setup.
+   */
+  let reconcilingResume = false;
+  /** Non-zero while this plugin writes modes: those changes are not inferred from. */
+  let writingModes = 0;
+  // Versions let work that a synchronous callback overtook notice, and stop
+  let choiceVersion = 0;
+  let attachmentVersion = 0;
+  let publishVersion = 0;
 
   const extractFromHLS = config.extractFromHLS !== false;
   const autoSelect = config.autoSelect ?? false;
@@ -225,6 +326,11 @@ export function createCaptionsPlugin(config: CaptionsPluginConfig = {}): Caption
   const { style: configStyle, rejected: rejectedConfigKeys } = sanitizeCaptionStyle(config.style);
   /** The viewer's overrides. Read from storage at init, changed by the style methods. */
   let viewerStyle: CaptionStyle = {};
+  /**
+   * Style changes made before init (`null` is a reset), replayed over the saved
+   * style so init cannot undo them. Null once init has run.
+   */
+  let earlyStyleChanges: Array<CaptionStylePatch | null> | null = [];
   /** The `<style>` holding this player's `video::cue` rule, when one is needed. */
   let styleEl: HTMLStyleElement | null = null;
   /** The container carrying the scope attribute, kept for teardown after `api` is gone. */
@@ -277,14 +383,6 @@ export function createCaptionsPlugin(config: CaptionsPluginConfig = {}): Caption
   };
 
   /**
-   * Save the viewer layer, or delete the saved copy when it is empty.
-   */
-  const persistViewerStyle = (): void => {
-    if (!persistStyle) return;
-    writeStoredStyle(styleStorageKey, Object.keys(viewerStyle).length > 0 ? viewerStyle : null);
-  };
-
-  /**
    * Get video element from container.
    */
   const getVideo = (): HTMLVideoElement | null => {
@@ -301,15 +399,28 @@ export function createCaptionsPlugin(config: CaptionsPluginConfig = {}): Caption
    * up their replacements.
    */
   const cleanupTracks = (): void => {
-    for (const trackEl of addedTrackElements) {
-      trackEl.parentNode?.removeChild(trackEl);
+    for (const { element } of externalTracks) {
+      element.parentNode?.removeChild(element);
     }
-    addedTrackElements = [];
-    defaultTrackElement = null;
+    externalTracks = [];
 
     // Reset state
-    api?.setState('textTracks', []);
-    api?.setState('currentTextTrack', null);
+    publishTracks([], null);
+  };
+
+  /**
+   * Write both track state keys. A subscriber to the first can publish a newer
+   * snapshot (by selecting, or by loading something else) before the second is
+   * written; the older one then stops.
+   */
+  const publishTracks = (
+    tracks: ScarlettTextTrack[],
+    current: ScarlettTextTrack | null
+  ): void => {
+    const publication = ++publishVersion;
+    api?.setState('textTracks', tracks);
+    if (publication !== publishVersion) return;
+    api?.setState('currentTextTrack', current);
   };
 
   /**
@@ -336,7 +447,7 @@ export function createCaptionsPlugin(config: CaptionsPluginConfig = {}): Caption
     trackEl.default = false;
 
     videoEl.appendChild(trackEl);
-    addedTrackElements.push(trackEl);
+    externalTracks.push({ source, element: trackEl });
 
     // Ensure the track starts disabled
     if (trackEl.track) {
@@ -359,14 +470,10 @@ export function createCaptionsPlugin(config: CaptionsPluginConfig = {}): Caption
     const tracks: ScarlettTextTrack[] = [];
     let currentTrack: ScarlettTextTrack | null = null;
 
-    for (let i = 0; i < videoEl.textTracks.length; i++) {
-      const track = videoEl.textTracks[i];
-      // Only include subtitles/captions (skip chapters, metadata, etc.)
-      if (track.kind !== 'subtitles' && track.kind !== 'captions') continue;
-
+    for (const { track, id } of captionTracks(videoEl)) {
       const scarlettTrack: ScarlettTextTrack = {
-        id: `track-${i}`,
-        label: track.label || `Track ${i + 1}`,
+        id,
+        label: track.label || `Track ${Number(id.slice('track-'.length)) + 1}`,
         language: track.language || '',
         kind: track.kind as 'subtitles' | 'captions',
         active: track.mode === 'showing',
@@ -379,33 +486,298 @@ export function createCaptionsPlugin(config: CaptionsPluginConfig = {}): Caption
       }
     }
 
-    api?.setState('textTracks', tracks);
-    api?.setState('currentTextTrack', currentTrack);
+    publishTracks(tracks, currentTrack);
+  };
+
+  /** Record a new standing choice. Work begun for the older one then stops. */
+  const setChoice = (next: CaptionChoice): void => {
+    choice = next;
+    choiceVersion++;
+  };
+
+  /** Drop the choice and what was learnt about the tracks: the media changed. */
+  const forgetChoice = (): void => {
+    choice = null;
+    choiceVersion++;
+    hasAutoSelected = false;
+    baseline = null;
+    awaitingLoad = false;
+    knownTracks = new WeakSet();
+    lateTracks = new WeakSet();
+    shownTracks = new WeakSet();
+    reconcilingResume = false;
+    attachedList = null;
+    attachedResource = '';
+  };
+
+  /** Name a track as a choice target: by its source when it is one of ours. */
+  const targetFor = (track: globalThis.TextTrack): ChoiceTarget => {
+    const own = externalTracks.find((entry) => entry.element.track === track);
+    return own ? { kind: 'source', source: own.source } : { kind: 'track', track };
   };
 
   /**
-   * Select a text track by ID (or null to disable all).
+   * The track a target names, when the element has it now.
+   *
+   * @returns The track, or null for Off and for a track that is gone
+   */
+  const trackFor = (target: ChoiceTarget): globalThis.TextTrack | null => {
+    const videoEl = getVideo();
+    if (!videoEl || target.kind === 'off') return null;
+
+    const wanted =
+      target.kind === 'track'
+        ? target.track
+        : externalTracks.find((entry) => entry.source === target.source)?.element.track;
+
+    return captionTracks(videoEl).find(({ track }) => track === wanted)?.track ?? null;
+  };
+
+  /** Whether the choice can be put on the element as it stands. */
+  const isApplicable = (target: ChoiceTarget): boolean =>
+    target.kind === 'off' || trackFor(target) !== null;
+
+  /**
+   * Whether the element still carries the list and resource `media:loaded`
+   * attached to.
+   *
+   * @param videoEl - The observed element
+   * @returns True when the element, its TextTrackList, and its pinned resource match
+   */
+  const matchesAttachment = (videoEl: HTMLVideoElement): boolean =>
+    videoEl === loadedVideo &&
+    (attachedList === null || videoEl.textTracks === attachedList) &&
+    (attachedResource === '' || resourceOf(videoEl) === attachedResource);
+
+  /**
+   * Whether the element is settled on the current attachment with an intact
+   * baseline, so browser shows carry evidence and prior shows preserve late modes.
+   *
+   * @param videoEl - The observed element
+   * @returns True when settled, attached, not awaiting load, and matching the baseline
+   */
+  const isEligibleSettled = (videoEl: HTMLVideoElement): boolean => {
+    if (awaitingLoad || !isSettled(videoEl) || !matchesAttachment(videoEl) || !baseline) {
+      return false;
+    }
+    if (baseline.list !== videoEl.textTracks || baseline.resource !== resourceOf(videoEl)) {
+      return false;
+    }
+    const listed = captionTracks(videoEl).map(({ track }) => track);
+    return baseline.showing.every((track) => listed.includes(track));
+  };
+
+  /**
+   * Whether a marked resume is being reconciled under an applicable viewer
+   * choice or Off from either side.
+   *
+   * @returns True when automatic first shows of unshown late tracks must yield
+   */
+  const hasBindingIntent = (): boolean =>
+    reconcilingResume &&
+    choice !== null &&
+    (choice.owner === 'viewer' || choice.target.kind === 'off') &&
+    isApplicable(choice.target);
+
+  /**
+   * Show one caption track and disable the rest, or disable them all.
+   *
+   * Records a reached owned showing write before its callback runs, and
+   * samples any track already showing on an eligible settled source before
+   * disabling it.
+   *
+   * @param wanted - Track to show, or null for none
+   * @returns False when a callback made a newer choice or moved to another
+   *          load during a write; this one then stopped, and the newer work
+   *          leaves modes and state complete
+   */
+  const writeModes = (wanted: globalThis.TextTrack | null): boolean => {
+    const videoEl = getVideo();
+    if (!videoEl) return false;
+
+    const canSampleSettled = isEligibleSettled(videoEl);
+    const version = choiceVersion;
+    const attachment = attachmentVersion;
+    writingModes++;
+    try {
+      for (const { track } of captionTracks(videoEl)) {
+        if (track === wanted) {
+          shownTracks.add(track);
+          track.mode = 'showing';
+        } else {
+          if (canSampleSettled && track.mode === 'showing') {
+            shownTracks.add(track);
+          }
+          track.mode = 'disabled';
+        }
+        if (version !== choiceVersion || attachment !== attachmentVersion) return false;
+      }
+    } finally {
+      writingModes--;
+    }
+    return true;
+  };
+
+  /**
+   * Disable only the given tracks, leaving other showing tracks untouched.
+   *
+   * @param tracksToDisable - Tracks whose modes should be set to disabled
+   * @returns False when a synchronous callback superseded this choice or attachment
+   */
+  const disableTracks = (tracksToDisable: globalThis.TextTrack[]): boolean => {
+    const version = choiceVersion;
+    const attachment = attachmentVersion;
+    writingModes++;
+    try {
+      for (const track of tracksToDisable) {
+        track.mode = 'disabled';
+        if (version !== choiceVersion || attachment !== attachmentVersion) return false;
+      }
+    } finally {
+      writingModes--;
+    }
+    return true;
+  };
+
+  /** The element was reset: its modes say nothing until the next load. */
+  const resetBaseline = (): void => {
+    baseline = null;
+    awaitingLoad = true;
+  };
+
+  /** Note what is showing now, for the next change to be compared with. */
+  const refreshBaseline = (): void => {
+    const videoEl = getVideo();
+    if (!videoEl) {
+      baseline = null;
+      return;
+    }
+    if (!matchesAttachment(videoEl)) {
+      resetBaseline();
+      return;
+    }
+    baseline =
+      !awaitingLoad && isSettled(videoEl)
+        ? { list: videoEl.textTracks, resource: resourceOf(videoEl), showing: showingTracks(videoEl) }
+        : null;
+  };
+
+  /**
+   * Adopt a settled browser `change` against the previous baseline and refresh
+   * the baseline. On a `change` of the same settled resource, a newly showing
+   * track is the browser's pick, and the showing track going off while it stays
+   * listed is the browser's Off.
+   *
+   * @param before - The settled baseline before the change
+   * @param qualifying - Currently showing tracks that qualified to stay showing
+   */
+  const adoptBrowserChoice = (
+    before: ShowingBaseline,
+    qualifying: globalThis.TextTrack[]
+  ): void => {
+    const picked =
+      qualifying.find((track) => !before.showing.includes(track)) ??
+      (qualifying.length < before.showing.length ? qualifying[0] : undefined);
+
+    if (picked) {
+      setChoice({ owner: 'browser', target: targetFor(picked) });
+      hasAutoSelected = true;
+    } else if (qualifying.length === 0 && before.showing.length > 0) {
+      setChoice({ owner: 'browser', target: { kind: 'off' } });
+      hasAutoSelected = true;
+    }
+
+    refreshBaseline();
+  };
+
+  /**
+   * Remember tracks seen for the first time since setup. One found during a
+   * reset or a resume (other than a configured `<track>` element) is a late
+   * arrival; one found during ordinary playback is not, so the viewer's first
+   * pick of it in the browser's menu stands.
+   *
+   * @param videoEl - The observed element
+   */
+  const noteLateTracks = (videoEl: HTMLVideoElement): void => {
+    for (const { track } of captionTracks(videoEl)) {
+      if (knownTracks.has(track)) continue;
+      knownTracks.add(track);
+      const isConfigured = externalTracks.some((entry) => entry.element.track === track);
+      if (!isConfigured && (awaitingLoad || reconcilingResume)) {
+        lateTracks.add(track);
+      }
+    }
+  };
+
+  /**
+   * Put the standing choice back on the element after a native pause resume.
+   *
+   * The viewer's choice and an observed Off are applied again while they can be;
+   * a choice whose track was replaced leaves the replacements to the browser.
+   * A track the browser is showing takes over from a default or an earlier
+   * browser pick. A default whose track is gone goes through the load policy
+   * again, once.
+   */
+  const restoreChoice = (): void => {
+    const videoEl = getVideo();
+    if (!videoEl) return;
+
+    noteLateTracks(videoEl);
+
+    if (!choice) return;
+
+    const wanted = trackFor(choice.target);
+
+    if (choice.owner !== 'viewer' && choice.target.kind !== 'off') {
+      const other = showingTracks(videoEl).find((track) => track !== wanted);
+      if (other) {
+        setChoice({ owner: 'browser', target: targetFor(other) });
+        return;
+      }
+      if (!wanted && choice.owner === 'default') {
+        choice = null;
+        choiceVersion++;
+        hasAutoSelected = false;
+        return;
+      }
+    }
+
+    if (isApplicable(choice.target)) writeModes(wanted);
+  };
+
+  /**
+   * Select a track for the viewer (`track:text`), or disable all with null.
+   *
+   * The choice is recorded before any mode is touched, so work that a mode
+   * write or state write interrupts sees it.
    */
   const selectTrack = (trackId: string | null): void => {
     const videoEl = getVideo();
     if (!videoEl) return;
 
+    if (
+      !matchesAttachment(videoEl) ||
+      (baseline !== null &&
+        (baseline.list !== videoEl.textTracks || baseline.resource !== resourceOf(videoEl)))
+    ) {
+      resetBaseline();
+    }
+
     // An explicit choice ends auto-selection for this media, so re-syncing
     // never reinstates the default language over the user's pick.
     hasAutoSelected = true;
 
-    for (let i = 0; i < videoEl.textTracks.length; i++) {
-      const track = videoEl.textTracks[i];
-      if (track.kind !== 'subtitles' && track.kind !== 'captions') continue;
+    const picked = trackId
+      ? captionTracks(videoEl).find(({ id }) => id === trackId)?.track
+      : undefined;
 
-      const id = `track-${i}`;
-      if (trackId && id === trackId) {
-        track.mode = 'showing';
-      } else {
-        track.mode = 'disabled';
-      }
+    // An id naming no track disables everything but records no choice
+    if (!trackId || picked) {
+      setChoice({ owner: 'viewer', target: picked ? targetFor(picked) : { kind: 'off' } });
     }
 
+    if (!writeModes(picked ?? null)) return;
+    refreshBaseline();
     syncTracksToState();
   };
 
@@ -429,7 +801,7 @@ export function createCaptionsPlugin(config: CaptionsPluginConfig = {}): Caption
     if (!defaultSource) return undefined;
 
     const videoEl = getVideo();
-    const textTrack = defaultTrackElement?.track;
+    const textTrack = externalTracks.find((entry) => entry.source === defaultSource)?.element.track;
 
     if (videoEl && textTrack) {
       for (let i = 0; i < videoEl.textTracks.length; i++) {
@@ -463,8 +835,17 @@ export function createCaptionsPlugin(config: CaptionsPluginConfig = {}): Caption
   const maybeAutoSelect = (): void => {
     if ((!autoSelect && !defaultSource) || hasAutoSelected) return;
 
+    const videoEl = getVideo();
+    if (!videoEl) return;
+    if (!matchesAttachment(videoEl)) {
+      resetBaseline();
+      return;
+    }
+
     if (api?.getState('currentTextTrack')) {
       hasAutoSelected = true;
+      const shown = showingTracks(videoEl)[0];
+      if (shown && !choice) setChoice({ owner: 'browser', target: targetFor(shown) });
       return;
     }
 
@@ -474,7 +855,15 @@ export function createCaptionsPlugin(config: CaptionsPluginConfig = {}): Caption
     const match = marked ?? (autoSelect ? tracks.find(t => t.language === defaultLanguage) : undefined);
     if (!match) return;
 
-    selectTrack(match.id);
+    hasAutoSelected = true;
+
+    const selected = captionTracks(videoEl).find(({ id }) => id === match.id)?.track;
+    if (!selected) return;
+
+    setChoice({ owner: 'default', target: targetFor(selected) });
+    if (!writeModes(selected)) return;
+    refreshBaseline();
+    syncTracksToState();
     api?.logger.debug('Selected caption track on load', {
       language: match.language,
       id: match.id,
@@ -488,46 +877,121 @@ export function createCaptionsPlugin(config: CaptionsPluginConfig = {}): Caption
    * Fires for native HLS renditions appearing after load, for our own appended
    * tracks, and when something outside the player (Safari's native subtitle
    * menu) switches tracks.
+   *
+   * @param isChange - Whether the list fired `change`
    */
-  const handleTextTracksChanged = (): void => {
+  const handleTextTracksChanged = (isChange: boolean): void => {
+    const videoEl = getVideo();
+    // A change raised from inside one of our own mode writes: that writer syncs
+    if (!videoEl || writingModes > 0) return;
+
+    if (
+      !matchesAttachment(videoEl) ||
+      (baseline !== null &&
+        (baseline.list !== videoEl.textTracks ||
+          baseline.resource !== resourceOf(videoEl) ||
+          !isSettled(videoEl)))
+    ) {
+      resetBaseline();
+    }
+    noteLateTracks(videoEl);
+
+    const binding = hasBindingIntent();
+    const wanted = binding && choice ? trackFor(choice.target) : null;
+
+    if (!isEligibleSettled(videoEl)) {
+      if (
+        binding &&
+        showingTracks(videoEl).some((track) => lateTracks.has(track) && track !== wanted)
+      ) {
+        if (!writeModes(wanted)) return;
+      }
+      refreshBaseline();
+    } else if (baseline) {
+      const before = baseline;
+      const showing = showingTracks(videoEl);
+      const unwanted = binding
+        ? showing.filter(
+            (track) => lateTracks.has(track) && !shownTracks.has(track) && track !== wanted
+          )
+        : [];
+      const qualifying = showing.filter((track) => !unwanted.includes(track));
+
+      for (const track of showing) shownTracks.add(track);
+
+      if (unwanted.length > 0 && qualifying.length === 0) {
+        if (!writeModes(wanted)) return;
+        refreshBaseline();
+      } else if (unwanted.length > 0) {
+        if (!disableTracks(unwanted)) return;
+        if (isChange) adoptBrowserChoice(before, qualifying);
+      } else if (isChange) {
+        adoptBrowserChoice(before, qualifying);
+      }
+    }
+
+    const attachment = attachmentVersion;
     syncTracksToState();
-    maybeAutoSelect();
+    if (attachment === attachmentVersion) maybeAutoSelect();
   };
 
   /**
    * Observe the video's TextTrackList so track changes reach Scarlett state
-   * regardless of who created the tracks.
+   * regardless of who created the tracks, and the element's reset and metadata
+   * so the browser's choices are only read from a settled element. The
+   * listeners act for the current attachment only.
    */
   const observeTextTracks = (): void => {
-    const videoEl = getVideo();
-    if (!videoEl || observedTextTracks === videoEl.textTracks) return;
-
     unobserveTextTracks();
 
-    const list = videoEl.textTracks;
+    const videoEl = getVideo();
+    if (!videoEl) return;
+
+    const attachment = attachmentVersion;
+    const isCurrent = (): boolean => attachment === attachmentVersion;
+    const onListEvent = (): void => {
+      if (isCurrent()) handleTextTracksChanged(false);
+    };
+    const onChange = (): void => {
+      if (isCurrent()) handleTextTracksChanged(true);
+    };
+    const onEmptied = (): void => {
+      if (isCurrent()) resetBaseline();
+    };
+    const onMetadata = (): void => {
+      if (!isCurrent()) return;
+      if (!matchesAttachment(videoEl)) {
+        resetBaseline();
+        return;
+      }
+      if (!baseline && !awaitingLoad) refreshBaseline();
+    };
+
+    videoEl.addEventListener('emptied', onEmptied);
+    videoEl.addEventListener('loadedmetadata', onMetadata);
+
     // TextTrackList is an EventTarget in every browser we support, but not in
     // every test environment - degrade to the one-shot sync rather than throwing.
-    if (typeof list?.addEventListener !== 'function') return;
+    const list = typeof videoEl.textTracks?.addEventListener === 'function' ? videoEl.textTracks : null;
+    list?.addEventListener('addtrack', onListEvent);
+    list?.addEventListener('removetrack', onListEvent);
+    list?.addEventListener('change', onChange);
 
-    observedTextTracks = list;
-    observedTextTracks.addEventListener('addtrack', handleTextTracksChanged);
-    observedTextTracks.addEventListener('removetrack', handleTextTracksChanged);
-    observedTextTracks.addEventListener('change', handleTextTracksChanged);
+    stopObserving = (): void => {
+      videoEl.removeEventListener('emptied', onEmptied);
+      videoEl.removeEventListener('loadedmetadata', onMetadata);
+      list?.removeEventListener?.('addtrack', onListEvent);
+      list?.removeEventListener?.('removetrack', onListEvent);
+      list?.removeEventListener?.('change', onChange);
+    };
   };
 
   /**
-   * Stop observing the current TextTrackList.
+   * Stop observing the current element and its TextTrackList.
    */
   const unobserveTextTracks = (): void => {
-    if (typeof observedTextTracks?.removeEventListener !== 'function') {
-      observedTextTracks = null;
-      return;
-    }
-
-    observedTextTracks.removeEventListener('addtrack', handleTextTracksChanged);
-    observedTextTracks.removeEventListener('removetrack', handleTextTracksChanged);
-    observedTextTracks.removeEventListener('change', handleTextTracksChanged);
-    observedTextTracks = null;
+    stopObserving?.();
+    stopObserving = null;
   };
 
   /**
@@ -605,6 +1069,9 @@ export function createCaptionsPlugin(config: CaptionsPluginConfig = {}): Caption
 
     const hlsInstance = hlsPlugin.getHlsInstance();
 
+    const attachment = attachmentVersion;
+    const isCurrent = (): boolean => attachment === attachmentVersion;
+
     if (!hlsInstance) {
       // The provider hasn't built its instance yet. Retry exactly once - a
       // still-missing instance after that means this source isn't running
@@ -615,14 +1082,16 @@ export function createCaptionsPlugin(config: CaptionsPluginConfig = {}): Caption
         hlsRetryUsed = true;
         hlsRetryTimer = setTimeout(() => {
           hlsRetryTimer = null;
-          syncFromHls();
+          if (isCurrent()) syncFromHls();
         }, HLS_INSTANCE_RETRY_MS);
       }
       return;
     }
 
     unsubscribeFromHls();
-    hlsSubtitleHandler = (): void => extractHlsSubtitles();
+    hlsSubtitleHandler = (): void => {
+      if (isCurrent()) extractHlsSubtitles();
+    };
     hlsInstance.on(HLS_SUBTITLE_TRACKS_UPDATED, hlsSubtitleHandler);
 
     // Follow the switch, but only to re-read the element. Writing back to
@@ -630,7 +1099,9 @@ export function createCaptionsPlugin(config: CaptionsPluginConfig = {}): Caption
     // the 2026-08-10 duplicate-track incident documented in
     // extractHlsSubtitles(); syncTracksToState() is the single writer of
     // textTracks/currentTextTrack and stays that way.
-    hlsSubtitleSwitchHandler = (): void => syncTracksToState();
+    hlsSubtitleSwitchHandler = (): void => {
+      if (isCurrent()) syncTracksToState();
+    };
     hlsInstance.on(HLS_SUBTITLE_TRACK_SWITCH, hlsSubtitleSwitchHandler);
 
     extractHlsSubtitles();
@@ -643,9 +1114,120 @@ export function createCaptionsPlugin(config: CaptionsPluginConfig = {}): Caption
     if (!config.sources?.length) return;
 
     for (const source of config.sources) {
-      const trackEl = addTrackElement(source);
-      if (source === defaultSource) defaultTrackElement = trackEl;
+      addTrackElement(source);
     }
+  };
+
+  /**
+   * Keep each source's `<track>` element across a native pause resume, so its
+   * TextTrack survives, and replace only one that is gone from the video or no
+   * longer points at its file. Repaired configured tracks are recorded as known
+   * sources rather than late arrivals.
+   */
+  const repairSources = (): void => {
+    const videoEl = getVideo();
+
+    for (const source of config.sources ?? []) {
+      const entry = externalTracks.find((candidate) => candidate.source === source);
+      if (entry?.element.parentNode === videoEl && entry.element.getAttribute('src') === source.src) {
+        continue;
+      }
+
+      entry?.element.remove();
+      externalTracks = externalTracks.filter((candidate) => candidate !== entry);
+      addTrackElement(source);
+    }
+
+    if (videoEl) {
+      for (const { track } of captionTracks(videoEl)) {
+        if (externalTracks.some((entry) => entry.element.track === track)) {
+          knownTracks.add(track);
+          lateTracks.delete(track);
+        }
+      }
+    }
+  };
+
+  /**
+   * Attach to the media that just loaded.
+   *
+   * A load marked `native-pause-resume` for the source and element already
+   * attached keeps the tracks and puts the caption choice back. Every other
+   * load starts over: new `<track>` elements, no choice, defaults armed.
+   *
+   * @param payload - The `media:loaded` payload
+   */
+  const handleMediaLoaded = (payload?: { src: string; reason?: string }): void => {
+    const previousVideo = loadedVideo;
+    // Reset video reference (may be new element after source switch)
+    video = null;
+    const videoEl = getVideo();
+    const resumed =
+      payload?.reason === 'native-pause-resume' &&
+      videoEl !== null &&
+      videoEl === previousVideo &&
+      payload.src === loadedSrc;
+    loadedSrc = payload?.src ?? null;
+    loadedVideo = videoEl;
+
+    const attachment = ++attachmentVersion;
+    const isStale = (): boolean => attachment !== attachmentVersion;
+    hlsRetryUsed = false;
+    unsubscribeFromHls();
+    unobserveTextTracks();
+
+    if (resumed) {
+      repairSources();
+      attachedList = videoEl.textTracks;
+      attachedResource = resourceOf(videoEl);
+      baseline = null;
+      awaitingLoad = false;
+      reconcilingResume = true;
+    } else {
+      forgetChoice();
+      // Clean up previous tracks
+      cleanupTracks();
+      if (isStale()) return;
+      // Add external sources
+      initSources();
+      attachedList = videoEl?.textTracks ?? null;
+      attachedResource = videoEl ? resourceOf(videoEl) : '';
+    }
+
+    // Watch the TextTrackList before syncing, so nothing added between the
+    // two is missed.
+    observeTextTracks();
+
+    if (resumed) {
+      restoreChoice();
+      if (isStale()) return;
+    } else if (videoEl) {
+      // What is here at setup is not a late arrival
+      for (const { track } of captionTracks(videoEl)) knownTracks.add(track);
+    }
+    refreshBaseline();
+
+    // Pick up whatever already exists - our own <track> elements, and the
+    // renditions the browser parsed itself on the native HLS path, which
+    // never emit an addtrack event we could have waited for.
+    syncTracksToState();
+    if (isStale()) return;
+    maybeAutoSelect();
+    if (isStale()) return;
+
+    // hls.js path: subscribe, and read anything already parsed.
+    syncFromHls();
+  };
+
+  /** Let go of the media: nothing about it carries into the next load. */
+  const detach = (): void => {
+    attachmentVersion++;
+    loadedSrc = null;
+    loadedVideo = null;
+    forgetChoice();
+    unsubscribeFromHls();
+    unobserveTextTracks();
+    cleanupTracks();
   };
 
   return {
@@ -674,8 +1256,12 @@ export function createCaptionsPlugin(config: CaptionsPluginConfig = {}): Caption
 
       if (persistStyle) {
         // A change made before init wins over what was saved.
-        viewerStyle = { ...readStoredStyle(styleStorageKey), ...viewerStyle };
+        viewerStyle = (earlyStyleChanges ?? []).reduce<CaptionStyle>(
+          (style, change) => (change === null ? {} : applyStylePatch(style, change)),
+          readStoredStyle(styleStorageKey)
+        );
       }
+      earlyStyleChanges = null;
 
       api.defineState('captionStyle', effectiveStyle());
       applyStyle();
@@ -686,40 +1272,13 @@ export function createCaptionsPlugin(config: CaptionsPluginConfig = {}): Caption
       });
 
       // On media loaded, initialize tracks
-      const unsubLoaded = api.on('media:loaded', () => {
-        // Reset video reference (may be new element after source switch)
-        video = null;
-        hasAutoSelected = false;
-        hlsRetryUsed = false;
-
-        // Clean up previous tracks
-        cleanupTracks();
-
-        // Add external sources
-        initSources();
-
-        // Watch the TextTrackList before syncing, so nothing added between the
-        // two is missed.
-        observeTextTracks();
-
-        // Pick up whatever already exists - our own <track> elements, and the
-        // renditions the browser parsed itself on the native HLS path, which
-        // never emit an addtrack event we could have waited for.
-        syncTracksToState();
-        maybeAutoSelect();
-
-        // hls.js path: subscribe, and read anything already parsed.
-        syncFromHls();
-      });
+      const unsubLoaded = api.on('media:loaded', handleMediaLoaded);
 
       // On source change via load-request, clean up
       const unsubLoadRequest = api.on('media:load-request', () => {
         video = null;
-        hasAutoSelected = false;
         hlsRetryUsed = false;
-        unsubscribeFromHls();
-        unobserveTextTracks();
-        cleanupTracks();
+        detach();
       });
 
       // Register cleanup
@@ -727,18 +1286,14 @@ export function createCaptionsPlugin(config: CaptionsPluginConfig = {}): Caption
         unsubTrackText();
         unsubLoaded();
         unsubLoadRequest();
-        unsubscribeFromHls();
-        unobserveTextTracks();
-        cleanupTracks();
+        detach();
         removeStyle();
       });
     },
 
     destroy(): void {
       api?.logger.debug('Captions plugin destroyed');
-      unsubscribeFromHls();
-      unobserveTextTracks();
-      cleanupTracks();
+      detach();
       removeStyle();
       video = null;
       api = null;
@@ -755,12 +1310,12 @@ export function createCaptionsPlugin(config: CaptionsPluginConfig = {}): Caption
     setCaptionStyle(patch: CaptionStylePatch): void {
       if (typeof patch !== 'object' || patch === null) return;
 
-      const next: Record<string, unknown> = { ...viewerStyle };
+      const deletes: Record<string, null> = {};
       const values: Record<string, unknown> = {};
 
       for (const [key, value] of Object.entries(patch)) {
         if (value === null && isCaptionStyleKey(key)) {
-          delete next[key];
+          deletes[key] = null;
         } else {
           values[key] = value;
         }
@@ -771,14 +1326,21 @@ export function createCaptionsPlugin(config: CaptionsPluginConfig = {}): Caption
         api?.logger.warn('Ignoring invalid caption style values', { rejected });
       }
 
-      viewerStyle = { ...(next as CaptionStyle), ...style };
-      persistViewerStyle();
+      // Only what this call changes is saved: players sharing the key keep
+      // each other's other choices
+      const edit: CaptionStylePatch = { ...deletes, ...style };
+      if (Object.keys(edit).length > 0) {
+        viewerStyle = applyStylePatch(viewerStyle, edit);
+        earlyStyleChanges?.push(edit);
+        if (persistStyle) editStoredStyle(styleStorageKey, edit);
+      }
       applyStyle();
     },
 
     resetCaptionStyle(): void {
       viewerStyle = {};
-      persistViewerStyle();
+      earlyStyleChanges?.push(null);
+      if (persistStyle) writeStoredStyle(styleStorageKey, null);
       applyStyle();
     },
   };

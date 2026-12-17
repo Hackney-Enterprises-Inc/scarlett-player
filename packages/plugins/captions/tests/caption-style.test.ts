@@ -464,7 +464,9 @@ function modelStep(
   const choice: CaptionStyle = { fontSize: MODEL_WRITE_VALUES[index] };
 
   if (step === 'readFail') {
-    return state.held === undefined || state.held === null ? {} : { ...state.held };
+    // The last trustworthy base: what was held, else what storage last said
+    if (state.held !== undefined) return state.held === null ? {} : { ...state.held };
+    return state.seen === null || state.seen === 'unknown' ? {} : parseModelRaw(state.seen);
   }
 
   if (step === 'readOk') {
@@ -585,6 +587,437 @@ describe('stored style: every short sequence against a reference model', () => {
       failures,
       `${failures.length} of ${keyIndex} sequences diverged; first: ${failures[0] ?? 'none'}`
     ).toEqual([]);
+  });
+});
+
+/**
+ * Several players on one key. Each saves only what its viewer changed, merged
+ * into whatever storage holds at that moment.
+ */
+describe('style edits merged at the storage boundary', () => {
+  let keyIndex = 0;
+  /** A fresh key per test, so the module's per-key state starts clean. */
+  let key: string;
+
+  beforeEach(() => {
+    key = `k-merge-${keyIndex++}`;
+  });
+
+  const player = (config: Record<string, unknown> = {}) => {
+    const api = createMockApi();
+    const plugin = createCaptionsPlugin({ styleStorageKey: key, ...config });
+    plugin.init(api);
+    return { api, plugin };
+  };
+
+  /** What storage itself holds, or null when the key is absent. */
+  const stored = (): CaptionStyle | null => {
+    const raw = localStorage.getItem(key);
+    return raw === null ? null : (JSON.parse(raw) as { style: CaptionStyle }).style;
+  };
+
+  /** A write by someone else: another tab. */
+  const peerWrites = (style: CaptionStyle): void => {
+    localStorage.setItem(key, JSON.stringify({ v: 1, style }));
+  };
+
+  /**
+   * Make some storage methods throw.
+   *
+   * @returns Puts exactly those methods back
+   */
+  const block = (...methods: Array<'getItem' | 'setItem' | 'removeItem'>) => {
+    const spies = methods.map((method) =>
+      vi.spyOn(Storage.prototype, method).mockImplementation(() => {
+        throw new DOMException('denied', 'SecurityError');
+      })
+    );
+    return (): void => {
+      for (const spy of spies) spy.mockRestore();
+    };
+  };
+
+  it('keeps both choices when two mounted players change different fields', () => {
+    const a = player();
+    const b = player();
+
+    a.plugin.setCaptionStyle({ fontSize: 150 });
+    b.plugin.setCaptionStyle({ color: 'yellow' });
+
+    expect(stored()).toEqual({ fontSize: 150, color: 'yellow' });
+    expect(player().plugin.getCaptionStyleOverrides()).toEqual({ fontSize: 150, color: 'yellow' });
+    // Mounted players keep what they render
+    expect(a.plugin.getCaptionStyleOverrides()).toEqual({ fontSize: 150 });
+    expect(b.plugin.getCaptionStyleOverrides()).toEqual({ color: 'yellow' });
+    expect(cssOf(a.api)).not.toContain('color');
+    expect(cssOf(b.api)).not.toContain('font-size');
+  });
+
+  it('deletes only the field a peer clears', () => {
+    const a = player();
+    const b = player();
+    a.plugin.setCaptionStyle({ fontSize: 150, edgeStyle: 'outline' });
+
+    b.plugin.setCaptionStyle({ fontSize: null });
+
+    expect(stored()).toEqual({ edgeStyle: 'outline' });
+    expect(player().plugin.getCaptionStyleOverrides()).toEqual({ edgeStyle: 'outline' });
+    expect(a.plugin.getCaptionStyleOverrides()).toEqual({ fontSize: 150, edgeStyle: 'outline' });
+  });
+
+  it('does not bring back what a peer removed', () => {
+    peerWrites({ color: 'red' });
+    const a = player();
+    localStorage.removeItem(key);
+
+    a.plugin.setCaptionStyle({ fontSize: 150 });
+
+    expect(stored()).toEqual({ fontSize: 150 });
+    expect(a.plugin.getCaptionStyleOverrides()).toEqual({ color: 'red', fontSize: 150 });
+  });
+
+  it('applies same-field edits in the order they are made', () => {
+    const a = player();
+    const b = player();
+
+    a.plugin.setCaptionStyle({ fontSize: 50 });
+    b.plugin.setCaptionStyle({ fontSize: 200 });
+    expect(stored()).toEqual({ fontSize: 200 });
+    a.plugin.setCaptionStyle({ fontSize: 75 });
+    expect(stored()).toEqual({ fontSize: 75 });
+  });
+
+  it('keeps keys apart', () => {
+    const a = player();
+    const other = player({ styleStorageKey: `${key}-other` });
+
+    a.plugin.setCaptionStyle({ fontSize: 150 });
+    other.plugin.setCaptionStyle({ color: 'red' });
+
+    expect(stored()).toEqual({ fontSize: 150 });
+    expect(readStoredStyle(`${key}-other`)).toEqual({ color: 'red' });
+  });
+
+  it('removes the key when the merged result is empty', () => {
+    const a = player();
+    const b = player();
+    a.plugin.setCaptionStyle({ fontSize: 150 });
+
+    b.plugin.setCaptionStyle({ fontSize: null });
+
+    expect(localStorage.getItem(key)).toBeNull();
+  });
+
+  it.each(['{not json', '{"v":2,"style":{"color":"red"}}', '[1]'])(
+    'merges onto an empty base when storage holds %s',
+    (raw) => {
+      localStorage.setItem(key, raw);
+
+      player().plugin.setCaptionStyle({ fontSize: 150 });
+
+      expect(stored()).toEqual({ fontSize: 150 });
+    }
+  );
+
+  it('sanitizes the stored base it merges onto', () => {
+    const a = player();
+    localStorage.setItem(key, '{"v":1,"style":{"color":"red;}x{","edgeStyle":"raised","zoom":3}}');
+
+    a.plugin.setCaptionStyle({ fontSize: 150 });
+
+    expect(stored()).toEqual({ edgeStyle: 'raised', fontSize: 150 });
+  });
+
+  it.each([
+    ['an empty patch', {}],
+    ['only an invalid value', { color: 'red;}x{' }],
+    ['a null for an unknown field', { zoom: null }],
+    ['only undefined', { color: undefined }],
+  ])('does not touch storage for %s', (_name, patch) => {
+    peerWrites({ color: 'red' });
+    const a = player();
+    const spies = (['getItem', 'setItem', 'removeItem'] as const).map((method) =>
+      vi.spyOn(Storage.prototype, method)
+    );
+
+    a.plugin.setCaptionStyle(patch as never);
+
+    for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('commits before telling local listeners', () => {
+    const a = player();
+    let seen: CaptionStyle | null = null;
+    a.api.setState.mockImplementation(() => {
+      seen = stored();
+    });
+
+    a.plugin.setCaptionStyle({ fontSize: 150 });
+
+    expect(seen).toEqual({ fontSize: 150 });
+  });
+
+  describe('changes made before init', () => {
+    const early = (act: (plugin: ReturnType<typeof createCaptionsPlugin>) => void) => {
+      const plugin = createCaptionsPlugin({ styleStorageKey: key });
+      act(plugin);
+      plugin.init(createMockApi());
+      return plugin;
+    };
+
+    it('carries a set through, keeping the other saved fields', () => {
+      peerWrites({ edgeStyle: 'raised' });
+
+      const plugin = early((p) => p.setCaptionStyle({ fontSize: 150 }));
+
+      expect(plugin.getCaptionStyleOverrides()).toEqual({ edgeStyle: 'raised', fontSize: 150 });
+      expect(stored()).toEqual({ edgeStyle: 'raised', fontSize: 150 });
+    });
+
+    it('carries a delete through', () => {
+      peerWrites({ color: 'red', edgeStyle: 'raised' });
+
+      const plugin = early((p) => p.setCaptionStyle({ color: null }));
+
+      expect(plugin.getCaptionStyleOverrides()).toEqual({ edgeStyle: 'raised' });
+      expect(stored()).toEqual({ edgeStyle: 'raised' });
+    });
+
+    it('carries a reset and the edit after it through, even when storage refused', () => {
+      peerWrites({ color: 'red' });
+      const restore = block('getItem', 'setItem', 'removeItem');
+      const plugin = createCaptionsPlugin({ styleStorageKey: key });
+      plugin.resetCaptionStyle();
+      plugin.setCaptionStyle({ fontSize: 150 });
+      restore();
+
+      plugin.init(createMockApi());
+
+      expect(plugin.getCaptionStyleOverrides()).toEqual({ fontSize: 150 });
+    });
+
+    it('does not undo a delete whose commit storage refused', () => {
+      peerWrites({ color: 'red', edgeStyle: 'raised' });
+      const restore = block('getItem');
+      const plugin = createCaptionsPlugin({ styleStorageKey: key });
+      plugin.setCaptionStyle({ color: null });
+
+      plugin.init(createMockApi());
+      restore();
+
+      expect(plugin.getCaptionStyleOverrides()).toEqual({});
+      expect(readStoredStyle(key)).toEqual({ edgeStyle: 'raised' });
+    });
+  });
+
+  describe('while storage cannot be read', () => {
+    it('keeps field edits in memory even though writes work, over the last base', () => {
+      peerWrites({ color: 'red' });
+      const a = player();
+      const restore = block('getItem');
+      const writes = vi.spyOn(Storage.prototype, 'setItem');
+
+      a.plugin.setCaptionStyle({ fontSize: 150 });
+
+      expect(writes).not.toHaveBeenCalled();
+      expect(readStoredStyle(key)).toEqual({ color: 'red', fontSize: 150 });
+      restore();
+      // Reading reconciles and writes nothing
+      expect(readStoredStyle(key)).toEqual({ color: 'red', fontSize: 150 });
+      expect(writes).not.toHaveBeenCalled();
+      expect(stored()).toEqual({ color: 'red' });
+
+      a.plugin.setCaptionStyle({ edgeStyle: 'raised' });
+      expect(stored()).toEqual({ color: 'red', fontSize: 150, edgeStyle: 'raised' });
+    });
+
+    it('lays offline edits over what a peer saved meanwhile', () => {
+      peerWrites({ color: 'red' });
+      const a = player();
+      const restore = block('getItem');
+      a.plugin.setCaptionStyle({ fontSize: 150 });
+      restore();
+      peerWrites({ color: 'blue', fontFamily: 'serif' });
+
+      expect(readStoredStyle(key)).toEqual({ color: 'blue', fontFamily: 'serif', fontSize: 150 });
+      // Anchored to those bytes: a later change supersedes the lot
+      peerWrites({ edgeStyle: 'outline' });
+      expect(readStoredStyle(key)).toEqual({ edgeStyle: 'outline' });
+    });
+
+    it.each([
+      ['unchanged', false, { color: 'red', fontSize: 150, edgeStyle: 'raised' }],
+      ['changed', true, { fontFamily: 'serif', edgeStyle: 'raised' }],
+    ] as const)('judges an older failed commit by its bytes: %s', (_name, changed, expected) => {
+      peerWrites({ color: 'red' });
+      const a = player();
+      const b = player();
+      const writable = block('setItem');
+      a.plugin.setCaptionStyle({ fontSize: 150 });
+      const readable = block('getItem');
+      b.plugin.setCaptionStyle({ edgeStyle: 'raised' });
+      writable();
+      readable();
+      if (changed) peerWrites({ fontFamily: 'serif' });
+
+      expect(readStoredStyle(key)).toEqual(expected);
+      a.plugin.setCaptionStyle({ backgroundOpacity: 1 });
+      expect(stored()).toEqual({ ...expected, backgroundOpacity: 1 });
+    });
+
+    it('takes the first readable bytes as an unknown baseline', () => {
+      peerWrites({ color: 'red' });
+      const restore = block('getItem', 'setItem', 'removeItem');
+      const a = player();
+      a.plugin.setCaptionStyle({ fontSize: 150 });
+      restore();
+
+      expect(readStoredStyle(key)).toEqual({ color: 'red', fontSize: 150 });
+      peerWrites({ color: 'blue' });
+      expect(readStoredStyle(key)).toEqual({ color: 'blue' });
+    });
+
+    it('keeps both players’ choices when storage is blocked altogether', () => {
+      block('getItem', 'setItem', 'removeItem');
+      const a = player();
+      const b = player();
+
+      a.plugin.setCaptionStyle({ fontSize: 150 });
+      b.plugin.setCaptionStyle({ color: 'yellow' });
+
+      expect(player().plugin.getCaptionStyleOverrides()).toEqual({ fontSize: 150, color: 'yellow' });
+    });
+  });
+
+  describe('a commit or reset storage refuses', () => {
+    it('holds the merged result against the bytes it merged', () => {
+      peerWrites({ color: 'red' });
+      const a = player();
+      const b = player();
+      const restore = block('setItem');
+
+      a.plugin.setCaptionStyle({ fontSize: 150 });
+      b.plugin.setCaptionStyle({ edgeStyle: 'raised' });
+
+      expect(readStoredStyle(key)).toEqual({ color: 'red', fontSize: 150, edgeStyle: 'raised' });
+      restore();
+      peerWrites({ color: 'blue' });
+      expect(readStoredStyle(key)).toEqual({ color: 'blue' });
+    });
+
+    it.each([
+      ['a peer saved something else', true, { color: 'green', edgeStyle: 'raised' }],
+      ['the bytes are unchanged', false, { edgeStyle: 'raised' }],
+    ] as const)(
+      'reconciles a held reset with an offline edit when %s',
+      (_name, peerSaved, expected) => {
+        peerWrites({ fontSize: 200 });
+        const a = player();
+        const b = player();
+        const removable = block('removeItem');
+        a.plugin.resetCaptionStyle();
+        if (peerSaved) peerWrites({ color: 'green' });
+        const readable = block('getItem');
+        b.plugin.setCaptionStyle({ edgeStyle: 'raised' });
+        readable();
+        removable();
+
+        expect(readStoredStyle(key)).toEqual(expected);
+        b.plugin.setCaptionStyle({ fontFamily: 'serif' });
+        expect(stored()).toEqual({ ...expected, fontFamily: 'serif' });
+        expect(readStoredStyle(key)).toEqual({ ...expected, fontFamily: 'serif' });
+      }
+    );
+
+    // Compatibility guard: the immediate removal is what happens already
+    it('removes at once on reset while reads throw, and clears queued edits', async () => {
+      peerWrites({ color: 'red' });
+      const a = player();
+      const restore = block('getItem');
+      a.plugin.setCaptionStyle({ fontSize: 150 });
+      const removes = vi.spyOn(Storage.prototype, 'removeItem');
+
+      a.plugin.resetCaptionStyle();
+
+      expect(removes).toHaveBeenCalledWith(key);
+      restore();
+      expect(localStorage.getItem(key)).toBeNull();
+      // The same page, and a reload with fresh module state
+      expect(readStoredStyle(key)).toEqual({});
+      vi.resetModules();
+      const reloaded = await import('../src/caption-style');
+      expect(reloaded.readStoredStyle(key)).toEqual({});
+      a.plugin.setCaptionStyle({ edgeStyle: 'raised' });
+      expect(stored()).toEqual({ edgeStyle: 'raised' });
+    });
+
+    it('does not read storage before a reset', () => {
+      const a = player();
+      const reads = vi.spyOn(Storage.prototype, 'getItem');
+
+      a.plugin.resetCaptionStyle();
+
+      expect(reads).not.toHaveBeenCalled();
+    });
+  });
+
+  // Stress pass: seeded interleavings of three players while each storage
+  // method comes and goes. With nobody else writing, no choice may be lost,
+  // reordered or resurrected.
+  it('loses and resurrects nothing through seeded storage failures', () => {
+    let seed = 0x51ab7;
+    const next = (bound: number): number => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return (seed >>> 8) % bound;
+    };
+    const PATCHES = [
+      { fontSize: 50 },
+      { fontSize: 200 },
+      { fontSize: null },
+      { color: 'red' },
+      { color: null },
+      { edgeStyle: 'raised' },
+      { fontSize: 150, color: 'cyan' },
+      { edgeStyle: null, fontFamily: 'serif' },
+    ] as const;
+
+    for (let run = 0; run < 400; run++) {
+      localStorage.clear();
+      key = `k-stress-${run}`;
+      const players = [player(), player(), player()];
+      const model: Record<string, unknown> = {};
+      const trace: string[] = [];
+
+      for (let step = 0; step < 14; step++) {
+        const methods = (['getItem', 'setItem', 'removeItem'] as const).filter(() => next(3) === 0);
+        const restore = block(...methods);
+        const who = next(3);
+        const choice = next(PATCHES.length + 2);
+
+        if (choice === PATCHES.length) {
+          players[who].plugin.resetCaptionStyle();
+          for (const field of Object.keys(model)) delete model[field];
+          trace.push(`reset [${methods}]`);
+        } else if (choice === PATCHES.length + 1) {
+          readStoredStyle(key);
+          trace.push(`read [${methods}]`);
+        } else {
+          const patch = PATCHES[choice];
+          players[who].plugin.setCaptionStyle(patch as never);
+          for (const [field, value] of Object.entries(patch)) {
+            if (value === null) delete model[field];
+            else model[field] = value;
+          }
+          trace.push(`${JSON.stringify(patch)} [${methods}]`);
+        }
+        restore();
+        expect(readStoredStyle(key), `run ${run}: ${trace.join(' > ')}`).toEqual(model);
+      }
+
+      players[0].plugin.setCaptionStyle({ backgroundOpacity: 1 });
+      expect(stored(), `run ${run}: ${trace.join(' > ')}`).toEqual({ ...model, backgroundOpacity: 1 });
+      players.forEach((p) => p.plugin.destroy());
+    }
   });
 });
 

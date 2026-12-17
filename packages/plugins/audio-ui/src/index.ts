@@ -11,7 +11,7 @@
  * - Multiple layout modes (full, compact, mini)
  */
 
-import type { IPluginAPI, PluginType } from '@scarlett-player/core';
+import type { IPluginAPI, PluginType, StateChangeEvent } from '@scarlett-player/core';
 import { formatTime, SHARED_ICON_PATHS } from '@scarlett-player/core';
 import type {
   AudioUIPluginConfig,
@@ -363,6 +363,19 @@ const ICONS = {
 };
 
 /**
+ * A URL without its query string and fragment.
+ *
+ * A signed or refreshed URL for the same media differs only there, so two
+ * URLs that agree without them are the same track's source.
+ *
+ * @param src - Media source URL
+ * @returns The URL up to its query string or fragment
+ */
+function sourceKey(src: string): string {
+  return src.split(/[?#]/, 1)[0];
+}
+
+/**
  * Create an Audio UI Plugin instance.
  */
 export function createAudioUIPlugin(config?: Partial<AudioUIPluginConfig>): IAudioUIPlugin {
@@ -376,6 +389,15 @@ export function createAudioUIPlugin(config?: Partial<AudioUIPluginConfig>): IAud
   let styleElement: HTMLStyleElement | null = null;
   let layout: AudioUILayout = mergedConfig.layout!;
   let isVisible = true;
+
+  // Committed track metadata: the artist shown under the title, and the
+  // sourceKey of the media it belongs to. Queue-only `playlist:change`
+  // events (removing the playing entry, clearing the queue) never touch
+  // these directly; the artist commits once the pending track's own source
+  // loads, mirroring the analytics plugin's deferral.
+  let currentArtist = '';
+  let currentSourceKey: string | null = null;
+  let pendingTrack: { src: string | null; artist: string } | null = null;
 
   // Smooth progress animation state
   let animationFrameId: number | null = null;
@@ -748,6 +770,43 @@ export function createAudioUIPlugin(config?: Partial<AudioUIPluginConfig>): IAud
   };
 
   /**
+   * Commit or clear the displayed artist when the `source` state changes.
+   *
+   * A pending track that names its own source commits when that source (matched
+   * on its base URL) loads; a src-less pending track, such as a queue-only
+   * neighbour, commits only when the load differs from the source still playing.
+   * A token refresh of the track still playing after its entry was removed has
+   * the same sourceKey, so it leaves the committed artist and the pending track
+   * as they are; a load of an unrelated URL clears the artist. `source: null`
+   * (unload) clears the committed artist but keeps a pending track for the next
+   * load.
+   *
+   * @param source - The new `source` state value
+   */
+  const onSourceChange = (source: { src?: string } | null): void => {
+    const src = source?.src;
+    if (!src) {
+      currentArtist = '';
+      currentSourceKey = null;
+      return;
+    }
+
+    const key = sourceKey(src);
+    if (pendingTrack && pendingTrack.src !== null && sourceKey(pendingTrack.src) === key) {
+      currentArtist = pendingTrack.artist;
+      currentSourceKey = key;
+      pendingTrack = null;
+    } else if (pendingTrack && pendingTrack.src === null && key !== currentSourceKey) {
+      currentArtist = pendingTrack.artist;
+      currentSourceKey = key;
+      pendingTrack = null;
+    } else if (key !== currentSourceKey) {
+      currentArtist = '';
+      currentSourceKey = key;
+    }
+  };
+
+  /**
    * Update UI based on state
    */
   const updateUI = (): void => {
@@ -802,23 +861,34 @@ export function createAudioUIPlugin(config?: Partial<AudioUIPluginConfig>): IAud
       progressBar.setAttribute('aria-valuetext', formatTime(currentTime));
     }
 
-    // Update title/artist
-    const title = api.getState('title');
+    // Update title/artist. The title follows the `title` state key; the
+    // artist is the committed artist, which layout rebuilds restore through
+    // this function instead of resetting to the placeholder.
+    const title = api.getState('title') || '';
 
-    if (titleEl && title) {
-      titleEl.textContent = title;
+    if (titleEl) {
+      if (title) {
+        titleEl.textContent = title;
 
-      // Check if title needs scrolling in mini mode
-      if (layout === 'mini') {
-        const wrapper = titleEl.parentElement;
-        if (wrapper && titleEl.scrollWidth > wrapper.clientWidth) {
-          // Duplicate text for seamless scroll
-          titleEl.textContent = `${title}     -     ${title}     -     `;
-          titleEl.classList.add('scrolling');
-        } else {
-          titleEl.classList.remove('scrolling');
+        // Check if title needs scrolling in mini mode
+        if (layout === 'mini') {
+          const wrapper = titleEl.parentElement;
+          if (wrapper && titleEl.scrollWidth > wrapper.clientWidth) {
+            // Duplicate text for seamless scroll
+            titleEl.textContent = `${title}     -     ${title}     -     `;
+            titleEl.classList.add('scrolling');
+          } else {
+            titleEl.classList.remove('scrolling');
+          }
         }
+      } else {
+        titleEl.textContent = '-';
+        titleEl.classList.remove('scrolling');
       }
+    }
+
+    if (artistEl) {
+      artistEl.textContent = currentArtist || '-';
     }
 
     renderArtwork();
@@ -884,11 +954,23 @@ export function createAudioUIPlugin(config?: Partial<AudioUIPluginConfig>): IAud
       api = pluginApi;
       api.logger.info('Audio UI plugin initialized');
 
+      // A source already loaded when the UI mounts owns the artist slot: a
+      // later refresh of the same URL must not clear it, and an unrelated
+      // URL must clear it cleanly.
+      const existingSource = api.getState('source');
+      if (existingSource?.src) {
+        currentSourceKey = sourceKey(existingSource.src);
+      }
+
       // Create UI
       createUI();
 
-      // Listen for state changes
-      const unsubState = api.subscribeToState(() => {
+      // Listen for state changes. The `source` key commits or clears the
+      // displayed artist before the UI renders it.
+      const unsubState = api.subscribeToState((event: StateChangeEvent) => {
+        if (event.key === 'source') {
+          onSourceChange(event.value as { src?: string } | null);
+        }
         updateUI();
       });
 
@@ -899,12 +981,20 @@ export function createAudioUIPlugin(config?: Partial<AudioUIPluginConfig>): IAud
 
       // Listen for playlist changes. Artwork is deliberately not read from the
       // payload: selecting a track writes `poster` first, and queue-only events
-      // name a track whose media is not loaded.
+      // name a track whose media is not loaded. The handler never writes the
+      // DOM either: the artist waits in `pendingTrack` until the track's own
+      // `source` loads (see onSourceChange), and the title always comes from
+      // the `title` state key.
       const unsubPlaylist = api.on('playlist:change' as any, (payload: any) => {
-        if (payload?.track) {
-          if (titleEl) titleEl.textContent = payload.track.title || '-';
-          if (artistEl) artistEl.textContent = payload.track.artist || '-';
+        const track = payload?.track;
+        if (!track) {
+          pendingTrack = null;
+          return;
         }
+        pendingTrack = {
+          src: typeof track.src === 'string' && track.src.length > 0 ? track.src : null,
+          artist: typeof track.artist === 'string' ? track.artist : '',
+        };
       });
 
       const unsubShuffle = api.on('playlist:shuffle' as any, () => {
@@ -945,6 +1035,24 @@ export function createAudioUIPlugin(config?: Partial<AudioUIPluginConfig>): IAud
       container = null;
       styleElement = null;
       api = null;
+
+      // Reset committed track metadata and cached element references so a
+      // re-init starts from the placeholder state.
+      currentArtist = '';
+      currentSourceKey = null;
+      pendingTrack = null;
+      artworkImg = null;
+      artworkPlaceholder = null;
+      titleEl = null;
+      artistEl = null;
+      progressFill = null;
+      currentTimeEl = null;
+      durationEl = null;
+      playPauseBtn = null;
+      shuffleBtn = null;
+      repeatBtn = null;
+      volumeBtn = null;
+      volumeFill = null;
     },
 
     getElement(): HTMLElement | null {

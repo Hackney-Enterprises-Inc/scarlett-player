@@ -50,7 +50,11 @@ handler: that event is an incoming seek command and re-emitting it would loop.
 On completion it sets `seeking: false` and emits `playback:seeked { time }`.
 The [analytics plugin](../analytics/README.md#seek-tracking) uses this state
 transition to track native/element-driven seeks without duplicating recent
-player-requested seeks.
+player-requested seeks. When a provider reload or source release aborts an
+in-flight seek without firing `seeked` (`!video.seeking` at `loadedmetadata`,
+`playing`, `MANIFEST_PARSED`, or source release), the plugin silently
+reconciles `seeking` back to `false` without emitting `playback:seeked`, and
+clears `seeking: false` on terminal stall teardown.
 
 **Live seeks stop at the live sync position.** A `playback:seeking` request on
 a live stream is clamped to the DVR window, and its upper end is the live sync
@@ -69,7 +73,12 @@ a `NotAllowedError` (autoplay policy: no gesture yet, sound on), the plugin
 emits `playback:blocked { reason: 'autoplay', name }` and logs at info. The
 element stays paused and the viewer's own play works. Any other rejection is
 logged as a warning and emits nothing. A resume the browser refuses after a
-reconnect or error recovery is logged at info, not emitted.
+reconnect or error recovery is logged at info, not emitted. When a post-reload
+resume `play()` is rejected while the element stays paused, the plugin syncs
+`playing: false`, `paused: true`, `waiting: false`, `buffering: false`, and
+`playbackState` (`'paused'` after playback has started, `'ready'` before first
+play) without emitting `playback:pause` or `playback:blocked`, so the UI spinner
+stops and the stall watchdog and ceiling freeze until the viewer resumes.
 
 ## Segment measurements
 
@@ -319,25 +328,37 @@ never ends is:
 when the player has been `seeking` for a whole check interval with no segment
 arriving (hls.js then keeps re-seeking to the moving live window, so
 `currentTime` jumps forward while nothing is shown), the jumps are ignored and
-the seeking time counts as stalled time. The analytics error beacon carries
+the seeking time counts as stalled time. Repeated completed seeks without
+intervening playback progress are also bounded by an unpaused wall-time budget
+of one stall threshold (15 s by default) so they cannot defeat stall detection
+or `stallTimeoutMs` (provider seeks never reset the stall clock), while viewer
+scrubbing stays uninterrupted. The analytics error beacon carries
 `stalled: true` on the terminal error.
 
 **Native live (iOS Safari) is faster.** A native live stream ticks every second
-instead of every 15 s. After `liveStallNudgeMs` of stalled time (default
-`4000`, `0` disables) the plugin seeks to the live sync position, once per stall
-episode, when the playlist has advanced more than a second past the viewer, and
-skips the nudge when it has not. If the stall goes on, the reload hands off to
-auto-reconnect at 15 s of stalled time (it used to take 15 to 30 s). The nudge's
-seek is an ordinary element seek: one `playback:seeked` per episode. hls.js and
-native VOD keep the slow cadence.
+instead of every 15 s; streams that become `live: true` after playback starts
+upgrade to the 1 s fast-path cadence without losing accumulated stall time, and
+downgrade cleanly when `EXT-X-ENDLIST` ends live. After `liveStallNudgeMs` of
+stalled time (default `4000`, `0` disables) the plugin seeks to the live sync
+position, once per stall episode, when the playlist has advanced more than a
+second past the viewer, and skips the nudge when it has not. If the stall goes
+on, the reload hands off to auto-reconnect at 15 s of stalled time (it used to
+take 15 to 30 s). The nudge's seek is an ordinary element seek: one
+`playback:seeked` per episode. hls.js and native VOD keep the slow cadence.
 
 `stallTimeoutMs` (default `120000`, `0` disables) bounds the whole stall. Its
-clock starts at the first detection (on native live, at the nudge) and keeps running across reconnect attempts,
-including one that reloads fine and stalls again; only real playback progress
-resets it. When it runs out, live and VOD alike, reconnecting stops and the
-player emits `error:reconnect-exhausted` followed by a fatal `error`
-(`MEDIA_NETWORK_ERROR`, `detail.stalled: true`) instead of rebuffering silently
-forever. It does not run while the viewer is paused.
+clock starts at the first detection (on native live, at the nudge) and keeps
+running across reconnect attempts, including one that reloads fine and stalls
+again; only real playback progress resets it. When it fires less than 1 s after
+a seek re-based the stall reference (for example, a late forward seek with
+`autoReconnect: false`), a one-shot ~1 s grace re-check prevents a false fatal
+on a healthy stream. When `stallTimeoutMs` runs out, live and VOD alike,
+reconnecting stops and the player emits `error:reconnect-exhausted` followed by
+a fatal `error` (`MEDIA_NETWORK_ERROR`, `detail.stalled: true`) instead of
+rebuffering silently forever, preserving the true stall-episode reconnect
+attempt count across `loadedmetadata` reconnect reloads (`attempts` on
+`error:reconnect-exhausted` and fatal `detail.attempts`; `0` when
+`autoReconnect: false`). It does not run while the viewer is paused.
 
 Every media element error is also reported on `media:error`, as an
 `Error` whose numeric `code` is the `MediaError.code` and whose `detail`
@@ -419,6 +440,25 @@ is never released. While released the element shows its `poster`, or black,
 instead of the last frame. A release is not a stall: the stall clock and ceiling
 are cleared.
 
+The load that brings a released source back emits `media:loaded` with
+`reason: 'native-pause-resume'` beside `src` and `type`, so a plugin can tell
+the same media resuming from a new load and keep what the viewer chose (the
+captions plugin keeps their caption choice). Its timing and the other fields
+are those of any load. One release marks one completed load. If the resume
+fails, the mark stays for the retry or reconnect that gets the source back,
+including one the next play makes after a reconnect landed while paused. A new
+load, a provider switch, `destroy()` and a failure nothing will retry drop it.
+Every other `media:loaded` has no `reason`, including the one after a reconnect
+that released a source without the pause timer.
+
+The next `play()` is caught by a temporary wrapper on the element's `play`
+(the same one a deferred load uses). A wrapper of yours placed over it, or a
+reference you kept, stays safe to call: once the plugin's wrapper has run or
+been replaced it only forwards, with your receiver and arguments, to the `play`
+it wrapped. If a listener loads, switches or destroys from inside that first
+`play()`, the old call rejects with `AbortError` without playing, as an
+interrupted native play does.
+
 The timer starts on a viewer pause of a source that has been played (and after a
 reconnect, a resumed fetch or a provider switch); a native live source loaded
 but never played never changes `paused` and so is not released. That case is
@@ -475,7 +515,7 @@ console.log(diag.bandwidthEstimate); // bits per second
 console.log(diag.live);              // boolean
 console.log(diag.lowLatency);        // boolean
 console.log(diag.retryCount);        // Network + media retries
-console.log(diag.reconnectAttempts); // Auto-reconnect attempts
+console.log(diag.reconnectAttempts); // Auto-reconnect attempts (current cycle or stall episode)
 console.log(diag.buffered);          // Bounded buffered time ranges (max 32)
 console.log(diag.seekable);          // Bounded seekable time ranges (max 32)
 ```
