@@ -26,7 +26,7 @@ const player = await createPlayer({
 });
 ```
 
-The plugin appends its own element to the player container and injects one `<style>` element generated from the theme. The title comes from the `title` state key. When the playlist plugin is present, the `playlist:change` event also updates the title and artist.
+The plugin appends its own element to the player container and injects one `<style>` element generated from the theme. The title comes from the `title` state key. When the playlist plugin is present, `playlist:change` announces a track whose artist is shown once that track's `source` state loads, so removing the selected entry or clearing the queue keeps the playing track's title, artist and artwork. The committed artist and title persist across `setLayout()` rebuilds.
 
 ### Artwork
 
@@ -39,6 +39,10 @@ The `poster` state key is the only source of track artwork. The tile shows:
 When the playlist plugin selects a track, it writes that track's `artwork` to `poster`, or an empty string when the track has none, so the previous cover is cleared. Removing the selected entry or clearing the queue does not write `poster`, so the artwork stays.
 
 Artwork in a `playlist:change` payload is not read. If your own playlist code emits that event, move the artwork to `poster` state: when it switches tracks, call `player.setPoster(track.artwork || '')`, or `api.setState('poster', track.artwork || '')` from a plugin.
+
+### Track metadata
+
+The artist line commits only when the announced track's own `source` state loads, matching on the URL up to its query string and fragment so a signed or refreshed URL still counts. Queue-only `playlist:change` events — removing the selected entry, or clearing the queue — never overwrite the displayed title or artist. Loading an unrelated URL, or `source: null` from `unload()`, clears the artist back to `-`. A `playlist:change` payload without an artist commits the empty string.
 
 ## Configuration
 
@@ -87,7 +91,7 @@ audioUI.toggle();
 
 ## Events
 
-The plugin emits no events of its own. Clicks are translated into core events: `playback:play`, `playback:pause`, `playback:seeking`, `volume:mute` and `volume:change`. It listens to `playback:timeupdate`, `playlist:change`, `playlist:shuffle` and `playlist:repeat`, and re-renders on every state change.
+The plugin emits no events of its own. Clicks are translated into core events: `playback:play`, `playback:pause`, `playback:seeking`, `volume:mute` and `volume:change`. It listens to `playback:timeupdate`, `playlist:change`, `playlist:shuffle` and `playlist:repeat`, and re-renders on every state change. `playlist:change` only stages the artist for the pending track; the artist renders once that track's `source` state loads, and the title renders from the `title` state key.
 
 ## CSS
 

@@ -987,6 +987,7 @@ describe('artwork', () => {
       muted: false,
       title: '',
       poster,
+      source: null,
     };
     mockApi.getState.mockImplementation((key: string) => state[key]);
     await plugin.init(mockApi);
@@ -996,6 +997,12 @@ describe('artwork', () => {
   const setPoster = (poster: string): void => {
     state.poster = poster;
     mockApi.subscribeToState.mock.calls[0][0]({ key: 'poster', value: poster });
+  };
+
+  /** Write the source state and notify the registered state subscriber. */
+  const setSource = (source: { src?: string } | null): void => {
+    state.source = source;
+    mockApi.subscribeToState.mock.calls[0][0]({ key: 'source', value: source });
   };
 
   afterEach(async () => {
@@ -1134,13 +1141,19 @@ describe('artwork', () => {
     expectCover(FIRST);
   });
 
-  it('updates the artist from playlist events', async () => {
+  it('updates the artist from playlist events once the source loads', async () => {
     await mount();
 
+    // The track has no src, so any source load commits its artist. Until
+    // then the event only stages it.
     fire('playlist:change', { track: { title: 'One', artist: 'First Artist' }, index: 0 });
+    expect(artistText()).toBe('-');
+    setSource({ src: 'https://example.com/one.mp3' });
     expect(artistText()).toBe('First Artist');
 
     fire('playlist:change', { track: { title: 'Two' }, index: 1 });
+    expect(artistText()).toBe('First Artist');
+    setSource({ src: 'https://example.com/two.mp3' });
     expect(artistText()).toBe('-');
   });
 
@@ -1197,6 +1210,182 @@ describe('artwork', () => {
       expect(plugin.getElement()?.querySelector('img')).toBeNull();
       expect(placeholder()).toBeNull();
     }
+  });
+});
+
+describe('track metadata deferral', () => {
+  const SRC_A = 'https://example.com/a.mp3';
+  const SRC_B = 'https://example.com/b.mp3';
+  const SRC_C = 'https://example.com/c.mp3';
+
+  let plugin: IAudioUIPlugin;
+  let mockApi: ReturnType<typeof createMockApi>;
+  let state: Record<string, unknown>;
+
+  const titleEl = (): HTMLElement | null =>
+    plugin.getElement()?.querySelector('.scarlett-audio__title') ?? null;
+  const titleText = (): string | null | undefined => titleEl()?.textContent;
+  const artistText = (): string | null | undefined =>
+    plugin.getElement()?.querySelector('.scarlett-audio__artist')?.textContent;
+
+  /** Mount a plugin whose mocked state is read live from `state`. */
+  const mount = async (
+    config: Parameters<typeof createAudioUIPlugin>[0] = {},
+  ): Promise<void> => {
+    plugin = createAudioUIPlugin(config);
+    mockApi = createMockApi();
+    state = {
+      playing: false,
+      currentTime: 0,
+      duration: 100,
+      volume: 1,
+      muted: false,
+      title: '',
+      poster: '',
+      source: null,
+    };
+    mockApi.getState.mockImplementation((key: string) => state[key]);
+    await plugin.init(mockApi);
+  };
+
+  /** Invoke the handler the plugin registered for an event. */
+  const fire = (event: string, payload?: unknown): void => {
+    const call = mockApi.on.mock.calls.find(([name]) => name === event);
+    (call?.[1] as (data: unknown) => void)(payload);
+  };
+
+  /** Write the title state and notify the registered state subscriber. */
+  const setTitle = (title: string): void => {
+    state.title = title;
+    mockApi.subscribeToState.mock.calls[0][0]({ key: 'title', value: title });
+  };
+
+  /** Write the source state and notify the registered state subscriber. */
+  const setSource = (source: { src?: string } | null): void => {
+    state.source = source;
+    mockApi.subscribeToState.mock.calls[0][0]({ key: 'source', value: source });
+  };
+
+  /** Select a track, write its title, and load its source so the artist commits. */
+  const loadTrack = (title: string, artist: string, src: string): void => {
+    fire('playlist:change', { track: { title, artist, src }, index: 0 });
+    setTitle(title);
+    setSource({ src });
+  };
+
+  afterEach(async () => {
+    await plugin.destroy();
+  });
+
+  it('keeps the playing title and artist on queue-only playlist events', async () => {
+    await mount();
+    loadTrack('Song A', 'Artist A', SRC_A);
+    expect(titleText()).toBe('Song A');
+    expect(artistText()).toBe('Artist A');
+
+    // Removing the selected entry reports its neighbour without switching media.
+    fire('playlist:change', { track: { title: 'Neighbour', artist: 'Neighbour Artist', src: SRC_B }, index: 0 });
+    expect(titleText()).toBe('Song A');
+    expect(artistText()).toBe('Artist A');
+
+    // Clearing the queue reports no track.
+    fire('playlist:change', { track: null, index: -1 });
+    expect(titleText()).toBe('Song A');
+    expect(artistText()).toBe('Artist A');
+  });
+
+  it('commits the artist when the pending track source loads, matching on the base URL', async () => {
+    await mount();
+    loadTrack('Song A', 'Artist A', SRC_A);
+    expect(artistText()).toBe('Artist A');
+
+    // The next track's artist waits until its own source loads.
+    fire('playlist:change', { track: { title: 'Song B', artist: 'Artist B', src: SRC_B }, index: 1 });
+    expect(artistText()).toBe('Artist A');
+
+    // A signed URL matches the track's plain src up to its query and fragment.
+    setSource({ src: `${SRC_B}?token=abc#t=5` });
+    expect(artistText()).toBe('Artist B');
+
+    // A track without an artist commits the empty string: '-' again.
+    fire('playlist:change', { track: { title: 'Song C', src: SRC_A }, index: 2 });
+    setSource({ src: SRC_A });
+    expect(artistText()).toBe('-');
+  });
+
+  it('preserves the artist on a same-URL refresh and leaves an unrelated pending track', async () => {
+    await mount();
+    loadTrack('Song A', 'Artist A', SRC_A);
+
+    // A neighbour is selected but its media has not loaded.
+    fire('playlist:change', { track: { title: 'Song B', artist: 'Artist B', src: SRC_B }, index: 1 });
+
+    // A token refresh of the still-playing URL: same sourceKey, so the
+    // committed artist survives and the neighbour stays uncommitted.
+    setSource({ src: `${SRC_A}?token=2` });
+    expect(artistText()).toBe('Artist A');
+
+    fire('playlist:change', { track: { title: 'Song C', artist: 'Artist C', src: SRC_C }, index: 2 });
+    setSource({ src: `${SRC_A}?token=3` });
+    expect(artistText()).toBe('Artist A');
+  });
+
+  it('preserves the artist when a same-URL refresh races a src-less pending neighbour', async () => {
+    await mount();
+    loadTrack('Song A', 'Artist A', SRC_A);
+
+    // A queue-only event stages a neighbour that carries no source of its own.
+    fire('playlist:change', { track: { title: 'Neighbour', artist: 'Neighbour Artist' }, index: 0 });
+    expect(artistText()).toBe('Artist A');
+
+    // A signed-URL refresh of the still-playing track keeps its committed
+    // artist and leaves the src-less neighbour uncommitted, because matching
+    // on the base URL alone would wrongly commit it.
+    setSource({ src: `${SRC_A}?token=2` });
+    expect(artistText()).toBe('Artist A');
+
+    // Loading a genuinely different URL commits the staged neighbour.
+    setSource({ src: SRC_B });
+    expect(artistText()).toBe('Neighbour Artist');
+  });
+
+  it('clears the artist on an unrelated load and on unload', async () => {
+    await mount();
+    loadTrack('Song A', 'Artist A', SRC_A);
+
+    // Loading a different URL with nothing pending clears the artist.
+    setSource({ src: SRC_B });
+    expect(artistText()).toBe('-');
+
+    // Reloading the track re-commits it; unload() clears it again.
+    loadTrack('Song A', 'Artist A', SRC_A);
+    expect(artistText()).toBe('Artist A');
+    setSource(null);
+    expect(artistText()).toBe('-');
+  });
+
+  it('resets the title to the placeholder and drops the marquee when it clears', async () => {
+    await mount({ layout: 'mini' });
+    loadTrack('Song A', 'Artist A', SRC_A);
+    expect(titleText()).toBe('Song A');
+
+    titleEl()?.classList.add('scrolling');
+    setTitle('');
+    expect(titleText()).toBe('-');
+    expect(titleEl()?.classList.contains('scrolling')).toBe(false);
+  });
+
+  it('preserves the committed artist and title across layout rebuilds', async () => {
+    await mount();
+    loadTrack('Song A', 'Artist A', SRC_A);
+
+    plugin.setLayout('compact');
+    expect(artistText()).toBe('Artist A');
+    expect(titleText()).toBe('Song A');
+
+    plugin.setLayout('full');
+    expect(artistText()).toBe('Artist A');
+    expect(titleText()).toBe('Song A');
   });
 });
 
