@@ -545,8 +545,9 @@ jobs:
             exit 1
           fi
 
-  # Publish the embed bundles to TSP Assets (assets.thestreamplatform.com, the
-  # tsp-assets bucket on Backblaze B2).
+  # Publish the embed bundles to TSP Assets (assets.thestreamplatform.com,
+  # SeaweedFS on stor-dtw-01 behind the Bunny pull zone tsp-assets as primary,
+  # plus Backblaze B2 as the mirror/legacy target).
   #
   # This is a separate job on purpose. It used to be a step in the middle of the
   # release job, so when the old MinIO endpoint stopped answering, the upload
@@ -555,11 +556,11 @@ jobs:
   # v1.1.1 have none of those. Now nothing depends on the CDN, and this job can
   # be retried on its own with "Re-run failed jobs".
   #
-  # The B2_* values are owned by Doppler and mirrored into this repository's
-  # GitHub secrets by the Doppler GitHub Actions sync, so they are read here as
-  # ordinary secrets. Doppler stays the place you edit them; the sync pushes the
-  # change to GitHub. Never hand-edit them in the GitHub UI, the next sync would
-  # overwrite it.
+  # The 10 B2_* and STOR_DTW_01_* values are owned by Doppler and mirrored into
+  # this repository's GitHub secrets by the Doppler GitHub Actions sync, so they
+  # are read here as ordinary secrets. Doppler stays the place you edit them;
+  # the sync pushes the change to GitHub. Never hand-edit them in the GitHub UI,
+  # the next sync would overwrite it.
   #
   # The upload itself lives in scripts/upload-cdn.sh so that a local publish and
   # a CI publish run identical code. Locally, go through Doppler directly:
@@ -586,10 +587,10 @@ jobs:
           name: cdn-payload
           path: packages/embed
 
-      # The script validates every required B2_* value up front and verifies the
-      # CDN actually serves the result, so a secret that failed to sync fails
-      # with a message naming it instead of an empty --endpoint-url deep in the
-      # upload, which is how this broke before.
+      # The script validates all 10 required B2_* and STOR_DTW_01_* values up
+      # front and verifies the CDN actually serves the result, so a secret that
+      # failed to sync fails with a message naming it instead of an empty
+      # --endpoint-url deep in the upload, which is how this broke before.
       - name: Deploy to TSP Assets
         env:
           B2_ACCESS_KEY: ${{ secrets.B2_ACCESS_KEY }}
@@ -597,6 +598,11 @@ jobs:
           B2_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
           B2_REGION: ${{ secrets.B2_REGION }}
           B2_BUCKET: ${{ secrets.B2_BUCKET }}
+          STOR_DTW_01_ACCESS_KEY: ${{ secrets.STOR_DTW_01_ACCESS_KEY }}
+          STOR_DTW_01_SECRET_KEY: ${{ secrets.STOR_DTW_01_SECRET_KEY }}
+          STOR_DTW_01_ENDPOINT: ${{ secrets.STOR_DTW_01_ENDPOINT }}
+          STOR_DTW_01_REGION: ${{ secrets.STOR_DTW_01_REGION }}
+          STOR_DTW_01_BUCKET: ${{ secrets.STOR_DTW_01_BUCKET }}
         run: ./scripts/upload-cdn.sh "${{ needs.release.outputs.version }}"
 
       - name: CDN Summary
@@ -647,7 +653,7 @@ jobs:
   # Run workflow for that, the tag already exists and the whole run would skip.
   #
   # The webhook is SLACK_RELEASE_WEBHOOK_URL, a repository secret (Doppler syncs
-  # it like the B2_* values). It reaches the script only through env and is never
+  # it like the B2_* and STOR_DTW_01_* values). It reaches the script only through env and is never
   # printed. A missing secret warns and leaves the job green.
   #
   # Known gap: if npm succeeds but the demo step fails, the release job creates

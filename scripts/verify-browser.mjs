@@ -2276,7 +2276,7 @@ ${addonTags}
 // reload. Everything plays the local fixture or a routed local WHEP endpoint.
 {
   console.log('\n--- Scenario 13: shared links, change source, autoplay fallback ---');
-  const SAMPLE_PATTERN = /vod\.thestreamplatform\.com/;
+  const SAMPLE_PATTERN = /tspvideo\.net/;
   const DEMO_PATH = 'http://127.0.0.1:8899/demo/index.html';
   const linkFor = (src, type) => {
     const u = new global.URL(DEMO_PATH);

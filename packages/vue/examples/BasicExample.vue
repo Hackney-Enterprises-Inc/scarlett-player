@@ -68,7 +68,7 @@ const playerRef = ref();
 
 // Video sources
 const sources = {
-  hls: 'https://vod.thestreamplatform.com/demo/bbb-2160p-stereo/playlist.m3u8',
+  hls: 'https://tspvideo.net/demo/bbb-2160p-stereo/playlist.m3u8',
   mp4: 'https://example.com/video.mp4',
 };
 

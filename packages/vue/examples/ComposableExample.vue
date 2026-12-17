@@ -110,7 +110,7 @@ const {
   getCurrentQuality,
 } = useScarlettPlayer({
   container: containerRef,
-  src: 'https://vod.thestreamplatform.com/demo/bbb-2160p-stereo/playlist.m3u8',
+  src: 'https://tspvideo.net/demo/bbb-2160p-stereo/playlist.m3u8',
   autoplay: false,
   plugins: [
     createHLSPlugin({

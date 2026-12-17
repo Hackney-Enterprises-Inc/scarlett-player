@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
 # Publish the built embed bundles to TSP Assets, the platform asset CDN at
-# assets.thestreamplatform.com (the tsp-assets bucket on Backblaze B2, fronted
-# by Fastly).
+# assets.thestreamplatform.com (SeaweedFS on stor-dtw-01 behind the Bunny pull
+# zone tsp-assets as primary, with Backblaze B2 kept as the mirror/legacy
+# target).
 #
 # Usage:
 #   doppler run -- ./scripts/upload-cdn.sh            # version from packages/embed
@@ -13,9 +14,11 @@
 # check and the upload and runs only the check against CDN_BASE, so it needs
 # no secrets and can be pointed at any published version.
 #
-# Reads five values from the environment. Doppler owns all five; CI gets them
+# Reads ten values from the environment. Doppler owns all ten; CI gets them
 # from the GitHub secrets the Doppler sync mirrors into the repository:
 #   B2_ACCESS_KEY, B2_SECRET_KEY, B2_ENDPOINT, B2_REGION, B2_BUCKET
+#   STOR_DTW_01_ACCESS_KEY, STOR_DTW_01_SECRET_KEY, STOR_DTW_01_ENDPOINT,
+#   STOR_DTW_01_REGION, STOR_DTW_01_BUCKET
 #
 # This is the single source of truth for what lands on the CDN. The release
 # workflow calls this script rather than carrying its own copy of the upload
@@ -38,28 +41,49 @@ VERSION="${1:-$(node -p "require('./packages/embed/package.json').version")}"
 # Prove the CDN is serving what we just wrote. A publish that uploads to the
 # wrong bucket, or to a bucket nothing fronts, otherwise looks like a success.
 #
-# The check runs against the ORIGIN, not the edge. It used to fetch
-# latest/embed.umd.cjs five times, 2 s apart, and require the new version in
-# the body. latest/ is written with max-age=3600 (see upload() below), so any
-# Fastly edge still holding the previous copy may keep serving it for up to an
-# hour and the check could not pass. The v1.16.1 deploy (run 35784736238)
-# failed that way after a good upload: "latest/embed.umd.cjs does not contain
-# version 1.16.1 (stale cache?)". It also only read the first 512 bytes, see
-# has_version().
+# TSP Assets (assets.thestreamplatform.com) is fronted by the Bunny pull zone
+# tsp-assets backed by SeaweedFS on stor-dtw-01 (primary), with Backblaze B2
+# kept as the mirror/legacy target.
 #
-# Probed on 2026-09-23: latest/embed.umd.cjs?verify=<nonce> answered HTTP 200
-# with `x-cache: MISS, MISS` and `age: 0`, and the same ETag as
-# v1.16.1/embed.umd.cjs. An unknown query string misses Fastly's cache and
-# B2 ignores it, so the busted URL reads the origin. The versioned path has
-# never been requested before its release, so its first fetch is an origin
-# fetch too. B2's ETag is the MD5 of a single-part upload, and upload() writes
-# both copies from the same file, so equal ETags prove latest/ at the origin
-# is the file just uploaded; the version string in the versioned body proves
-# that file is this release.
+# The check runs against the ORIGIN, not the edge. Historically (when Fastly
+# fronted B2), it used to fetch latest/embed.umd.cjs five times, 2 s apart, and
+# require the new version in the body. latest/ is written with max-age=3600 (see
+# upload() below), so any CDN edge still holding the previous copy may keep
+# serving it for up to an hour and the check could not pass. The v1.16.1 deploy
+# (run 35784736238, during the Fastly era) failed that way after a good upload:
+# "latest/embed.umd.cjs does not contain version 1.16.1 (stale cache?)". It also
+# only read the first 512 bytes, see has_version().
+#
+# Historical probe (2026-09-23, Fastly + B2) and current Bunny + SeaweedFS
+# behavior: latest/embed.umd.cjs?verify=<nonce> busts the CDN cache with an
+# unknown query string that the S3-compatible origin ignores, so the busted URL
+# reads the origin (on 2026-09-23 v1.16.1 answered HTTP 200 with `x-cache: MISS,
+# MISS`, `age: 0`, and the same ETag as v1.16.1/embed.umd.cjs). The versioned
+# path has never been requested before its release, so its first fetch is an
+# origin fetch too. A single-part S3 upload returns a consistent ETag for
+# identical bytes, and upload() writes both copies from the same file, so equal
+# ETags prove latest/ at the origin is the file just uploaded; the version
+# string in the versioned body proves that file is this release.
 #
 # One curl per URL with -D and -o, so status, headers and body all come from
 # the same response.
 verify_dir=""
+stor_aws_config=""
+
+# Unified cleanup. Both temp paths start empty and are only set when the mode
+# that creates them runs, so VERIFY_ONLY=1 (no stor_aws_config) and SKIP_VERIFY=1
+# (no verify_dir) both clean up whatever exists. The `if` guards (never
+# `[ -n ... ] && rm ...`) matter: a false `&&` as the last statement of an EXIT
+# trap would flip a successful exit code to 1.
+cleanup() {
+  if [ -n "$verify_dir" ]; then
+    rm -rf "$verify_dir"
+  fi
+  if [ -n "$stor_aws_config" ]; then
+    rm -f "$stor_aws_config"
+  fi
+}
+trap cleanup EXIT
 
 # fetch <name> <url>: headers to <name>.h, body to <name>.b, curl's exit code
 # to <name>.rc, prints the HTTP status. curl prints 000 itself when it never
@@ -123,7 +147,6 @@ has_version() {
 
 verify() {
   verify_dir=$(mktemp -d)
-  trap 'rm -rf "$verify_dir"' EXIT
 
   versioned_path="v${VERSION}/embed.umd.cjs"
   latest_path="latest/embed.umd.cjs"
@@ -206,11 +229,25 @@ if [ "$VERIFY_ONLY" = "1" ]; then
   exit 0
 fi
 
-# Every required credential, checked up front. An unset value used to reach the
-# AWS CLI as an empty string and fail deep in the upload with "scheme is
-# missing", which says nothing about the actual problem.
+# Every required credential for both targets (Backblaze B2 and SeaweedFS on
+# stor-dtw-01), checked up front. An unset value used to reach the AWS CLI as an
+# empty string and fail deep in the upload with "scheme is missing", which says
+# nothing about the actual problem.
+REQUIRED_VARS=(
+  B2_ACCESS_KEY
+  B2_SECRET_KEY
+  B2_ENDPOINT
+  B2_REGION
+  B2_BUCKET
+  STOR_DTW_01_ACCESS_KEY
+  STOR_DTW_01_SECRET_KEY
+  STOR_DTW_01_ENDPOINT
+  STOR_DTW_01_REGION
+  STOR_DTW_01_BUCKET
+)
+
 missing=()
-for var in B2_ACCESS_KEY B2_SECRET_KEY B2_ENDPOINT B2_REGION B2_BUCKET; do
+for var in "${REQUIRED_VARS[@]}"; do
   if [ -z "${!var:-}" ]; then
     missing+=("$var")
   fi
@@ -233,11 +270,24 @@ if [ ! -d "$DIST" ]; then
   exit 1
 fi
 
-# The AWS CLI talks to B2 over its S3-compatible API. Region must match the one
-# in the endpoint host (us-east-005 for s3.us-east-005.backblazeb2.com).
-export AWS_ACCESS_KEY_ID="$B2_ACCESS_KEY"
-export AWS_SECRET_ACCESS_KEY="$B2_SECRET_KEY"
-export AWS_DEFAULT_REGION="$B2_REGION"
+# STOR_DTW_01 (stor-dtw-01.heiops.com) has no wildcard DNS, so aws s3 cp must
+# force path-style addressing. AWS CLI v2 has no --addressing-style CLI flag,
+# so we configure s3.addressing_style = path via a private AWS_CONFIG_FILE.
+# Created only on the upload path: VERIFY_ONLY=1 exits above, before this runs.
+stor_aws_config=$(mktemp)
+chmod 600 "$stor_aws_config"
+printf '[default]\ns3 =\n    addressing_style = path\n' > "$stor_aws_config"
+
+# Both Backblaze B2 and SeaweedFS on stor-dtw-01 expose S3-compatible APIs.
+# Credentials and region are passed inline per `aws s3 cp` call in
+# upload_target() rather than exported globally so the two targets remain
+# isolated and neither target's credentials leak into the other's calls.
+# AWS_PROFILE, AWS_DEFAULT_PROFILE and AWS_CONFIG_FILE are unset too, so an
+# ambient profile or config file in a developer's shell never leaks into B2 or
+# STOR_DTW_01 uploads (STOR_DTW_01 gets its own private config inline instead).
+# AWS_SESSION_TOKEN and AWS_SECURITY_TOKEN are unset as well so an active
+# ambient STS/SSO session never sends a session token alongside the target keys.
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_SECURITY_TOKEN AWS_DEFAULT_REGION AWS_PROFILE AWS_DEFAULT_PROFILE AWS_CONFIG_FILE
 
 # The AWS CLI began sending CRC32 integrity headers by default in v2.23 and not
 # every S3-compatible backend accepts them. Only send them where the operation
@@ -245,16 +295,76 @@ export AWS_DEFAULT_REGION="$B2_REGION"
 export AWS_REQUEST_CHECKSUM_CALCULATION="${AWS_REQUEST_CHECKSUM_CALCULATION:-when_required}"
 export AWS_RESPONSE_CHECKSUM_VALIDATION="${AWS_RESPONSE_CHECKSUM_VALIDATION:-when_required}"
 
-BASE_PATH="s3://${B2_BUCKET}/scarlett-player"
-
 echo "Publishing Scarlett Player v${VERSION} to TSP Assets"
-echo "  bucket:   ${B2_BUCKET}"
-echo "  endpoint: ${B2_ENDPOINT}"
-echo "  region:   ${B2_REGION}"
+echo "  target b2:"
+echo "    bucket:   ${B2_BUCKET}"
+echo "    endpoint: ${B2_ENDPOINT}"
+echo "    region:   ${B2_REGION}"
+echo "  target stor-dtw-01:"
+echo "    bucket:   ${STOR_DTW_01_BUCKET}"
+echo "    endpoint: ${STOR_DTW_01_ENDPOINT}"
+echo "    region:   ${STOR_DTW_01_REGION}"
 echo ""
 
-# Write each file twice: an immutable versioned copy, and the rolling latest
-# copy on a short TTL.
+upload_target() {
+  local access_key="$1"
+  local secret_key="$2"
+  local region="$3"
+  local endpoint="$4"
+  local bucket="$5"
+  local src="$6"
+  local dest="$7"
+  local content_type="$8"
+  local aws_config_file="${9:-}"
+  local base_path="s3://${bucket}/scarlett-player"
+
+  if [ -n "$aws_config_file" ]; then
+    # STOR_DTW_01: path-style addressing forced through the private AWS config.
+    AWS_CONFIG_FILE="$aws_config_file" \
+    AWS_PROFILE="default" \
+    AWS_ACCESS_KEY_ID="$access_key" \
+    AWS_SECRET_ACCESS_KEY="$secret_key" \
+    AWS_DEFAULT_REGION="$region" \
+    aws s3 cp "$src" "${base_path}/v${VERSION}/${dest}" \
+      --endpoint-url "${endpoint}" \
+      --content-type "${content_type}" \
+      --cache-control "public, max-age=31536000, immutable" \
+      --only-show-errors
+
+    AWS_CONFIG_FILE="$aws_config_file" \
+    AWS_PROFILE="default" \
+    AWS_ACCESS_KEY_ID="$access_key" \
+    AWS_SECRET_ACCESS_KEY="$secret_key" \
+    AWS_DEFAULT_REGION="$region" \
+    aws s3 cp "$src" "${base_path}/latest/${dest}" \
+      --endpoint-url "${endpoint}" \
+      --content-type "${content_type}" \
+      --cache-control "public, max-age=3600" \
+      --only-show-errors
+  else
+    # B2: no AWS_CONFIG_FILE or AWS_PROFILE, just the inline credentials.
+    AWS_ACCESS_KEY_ID="$access_key" \
+    AWS_SECRET_ACCESS_KEY="$secret_key" \
+    AWS_DEFAULT_REGION="$region" \
+    aws s3 cp "$src" "${base_path}/v${VERSION}/${dest}" \
+      --endpoint-url "${endpoint}" \
+      --content-type "${content_type}" \
+      --cache-control "public, max-age=31536000, immutable" \
+      --only-show-errors
+
+    AWS_ACCESS_KEY_ID="$access_key" \
+    AWS_SECRET_ACCESS_KEY="$secret_key" \
+    AWS_DEFAULT_REGION="$region" \
+    aws s3 cp "$src" "${base_path}/latest/${dest}" \
+      --endpoint-url "${endpoint}" \
+      --content-type "${content_type}" \
+      --cache-control "public, max-age=3600" \
+      --only-show-errors
+  fi
+}
+
+# Write each file twice per target (Backblaze B2 and SeaweedFS on stor-dtw-01):
+# an immutable versioned copy, and the rolling latest copy on a short TTL.
 upload() {
   local src="$1"
   local dest="$2"
@@ -267,17 +377,26 @@ upload() {
 
   echo "  ${dest}"
 
-  aws s3 cp "$src" "${BASE_PATH}/v${VERSION}/${dest}" \
-    --endpoint-url "${B2_ENDPOINT}" \
-    --content-type "${content_type}" \
-    --cache-control "public, max-age=31536000, immutable" \
-    --only-show-errors
+  upload_target \
+    "$B2_ACCESS_KEY" \
+    "$B2_SECRET_KEY" \
+    "$B2_REGION" \
+    "$B2_ENDPOINT" \
+    "$B2_BUCKET" \
+    "$src" \
+    "$dest" \
+    "$content_type"
 
-  aws s3 cp "$src" "${BASE_PATH}/latest/${dest}" \
-    --endpoint-url "${B2_ENDPOINT}" \
-    --content-type "${content_type}" \
-    --cache-control "public, max-age=3600" \
-    --only-show-errors
+  upload_target \
+    "$STOR_DTW_01_ACCESS_KEY" \
+    "$STOR_DTW_01_SECRET_KEY" \
+    "$STOR_DTW_01_REGION" \
+    "$STOR_DTW_01_ENDPOINT" \
+    "$STOR_DTW_01_BUCKET" \
+    "$src" \
+    "$dest" \
+    "$content_type" \
+    "$stor_aws_config"
 }
 
 # Every bundle, chunk and stylesheet the build produced, by glob.
