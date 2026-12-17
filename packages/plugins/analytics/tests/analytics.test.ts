@@ -19,7 +19,7 @@ const mockConfig: AnalyticsConfig = {
   isLive: false,
   viewerId: 'test-viewer-456',
   viewerPlan: 'ppv',
-  heartbeatInterval: 100, // Fast for testing
+  heartbeatInterval: 1000, // Minimum floor for testing
   disableInDev: false,
 };
 

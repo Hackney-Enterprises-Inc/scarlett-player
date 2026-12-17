@@ -82,18 +82,18 @@ it('does not reopen a progress episode on a backward position discontinuity', as
   expect(h.sent('rebufferStart')).toHaveLength(1); h.advancePosition(1); vi.advanceTimersByTime(500); expect(h.sent('rebufferEnd')).toHaveLength(1);
 });
 it('rolls back DVR credit using the measured interval, including a mode change', async () => {
-  h = await createHarness({ heartbeatInterval: 500, isLive: true }); h.attachVideo(false); h.play(false); h.advancePosition(1);
+  h = await createHarness({ heartbeatInterval: 1000, isLive: true }); h.attachVideo(false); h.play(false); h.advancePosition(1);
   vi.advanceTimersByTime(500); h.bus.emit('playback:seeking', { time: 1 }); h.state.set('liveEdge', false);
   vi.advanceTimersByTime(500); vi.advanceTimersByTime(2000);
   expect(h.plugin.getMetrics().playTime).toBe(500); expect(h.plugin.getMetrics().dvrTime).toBe(0);
 });
 
 it('never reports cumulative play credit that a later progress stall takes back, and never overlaps it with the rebuffer', async () => {
-  h = await createHarness({ heartbeatInterval: 700, isLive: true }); h.attachVideo(false); h.play(false); h.advancePosition(1);
+  h = await createHarness({ heartbeatInterval: 1000, isLive: true }); h.attachVideo(false); h.play(false); h.advancePosition(1);
   // Normal playback: the element advances every sample
   for (let t = 1.5; t <= 4; t += 0.5) { vi.advanceTimersByTime(500); h.advancePosition(t); }
   // Then it freezes for long enough to confirm a stall, across several heartbeats, and resumes
-  vi.advanceTimersByTime(4000); h.advancePosition(4.5); vi.advanceTimersByTime(1400);
+  vi.advanceTimersByTime(4000); h.advancePosition(4.5); vi.advanceTimersByTime(2000);
   window.dispatchEvent(new Event('pagehide'));
   expect(h.sent('rebufferStart')).toHaveLength(1);
   const metrics = [...h.sent('heartbeat'), ...h.sent('viewEnd')];

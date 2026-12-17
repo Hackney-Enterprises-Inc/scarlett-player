@@ -18,11 +18,11 @@ describe('beacon ordering and seek source', () => {
   });
 
   it('sequences every dispatched beacon without a gap for a sampled-out error', async () => {
-    h = await createHarness({ errorSampleRate: 0, heartbeatInterval: 100 });
+    h = await createHarness({ errorSampleRate: 0, heartbeatInterval: 1000 });
     h.play();
     vi.spyOn(Math, 'random').mockReturnValue(0.5);
     h.bus.emit('media:error', { error: new Error('sampled out') });
-    vi.advanceTimersByTime(100);
+    vi.advanceTimersByTime(1000);
     h.bus.emit('playback:seeking', { time: 40 });
     h.plugin.trackEvent('test');
     h.bus.emit('playback:ended', undefined);
