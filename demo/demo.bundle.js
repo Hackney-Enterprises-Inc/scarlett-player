@@ -58525,9 +58525,9 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
 
   // demo/scenarios.ts
   var SAMPLE = {
-    hls: "https://vod.thestreamplatform.com/demo/bbb-2160p-stereo/playlist.m3u8",
-    mp4: "https://vod.thestreamplatform.com/demo/bbb-2160p-stereo.mp4",
-    audio: "https://vod.thestreamplatform.com/demo/winamp-it-really-whips-the-llamas-ass.mp3",
+    hls: "https://tspvideo.net/demo/bbb-2160p-stereo/playlist.m3u8",
+    mp4: "https://tspvideo.net/demo/bbb-2160p-stereo.mp4",
+    audio: "https://tspvideo.net/demo/winamp-it-really-whips-the-llamas-ass.mp3",
     poster: "assets/key-art-169.jpg",
     artwork: "assets/key-art-square.jpg",
     videoTitle: "Big Buck Bunny",

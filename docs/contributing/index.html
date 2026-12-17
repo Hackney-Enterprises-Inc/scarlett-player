@@ -471,7 +471,7 @@ variable controls only the <code>notify</code> job: running the script by hand a
 dry run do not read it.</p>
 <p>An enabled job also needs the repository secret <code>SLACK_RELEASE_WEBHOOK_URL</code>, an
 incoming-webhook URL that fixes the channel. Keep it in Doppler and let the
-Doppler sync mirror it, like the <code>B2_*</code> values; the secret can stay in place
+Doppler sync mirror it, like the <code>B2_*</code> and <code>STOR_DTW_01_*</code> values; the secret can stay in place
 while notifications are off. Without the secret the job logs a warning and stays
 green. For an approved delivery test, point the webhook at a private test
 channel and re-point it afterwards.</p>

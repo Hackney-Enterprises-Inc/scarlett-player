@@ -483,7 +483,7 @@ dry run do not read it.
 
 An enabled job also needs the repository secret `SLACK_RELEASE_WEBHOOK_URL`, an
 incoming-webhook URL that fixes the channel. Keep it in Doppler and let the
-Doppler sync mirror it, like the `B2_*` values; the secret can stay in place
+Doppler sync mirror it, like the `B2_*` and `STOR_DTW_01_*` values; the secret can stay in place
 while notifications are off. Without the secret the job logs a warning and stays
 green. For an approved delivery test, point the webhook at a private test
 channel and re-point it afterwards.
