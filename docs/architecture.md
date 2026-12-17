@@ -716,19 +716,38 @@ Recovery lives in the provider, not in core. In `@scarlett-player/hls`:
   0 disables), because live has no reconnect window and a reload that stalls
   again would otherwise start over. The clock starts at the first stall
   detection, survives `cancelReconnect(true)` after a "successful" reconnect and
-  resets only on real playback progress. At the ceiling the same
+  resets only on real playback progress. Stall-episode reconnect attempts are
+  tracked across `cancelReconnect(true)` reloads and reported on
+  `error:reconnect-exhausted`, fatal `detail.attempts` and
+  `getDiagnostics().reconnectAttempts`. A late seek within 1 s of
+  `stallTimeoutMs` gets a one-shot ~1 s grace re-check; at the ceiling the same
   `emitReconnectExhausted()` path runs with `detail.stalled: true`. Hidden,
   offline and paused time is not counted.
 - The stall watchdog sums eligible check gaps without progress and arms at a
   source's first `playing`. It is not stopped by `playing: false`: a pause
   freezes the clock (nothing added, nothing reset), so a pause/play during a
-  stall keeps detection running, and a resumed but buffering element counts. A
-  finished seek re-bases the position, so its jump is not progress. A native
-  live stream ticks at 1 s: at `liveStallNudgeMs` (4000) of stalled time
+  stall keeps detection running, and a resumed but buffering element counts.
+  Finished seeks and provider `currentTime` writes re-base the stall position
+  without defeating the ceiling, and seek-only resets are bounded by an unpaused
+  wall-time budget of one stall threshold (15 s by default) so repeated
+  completed seeks without real progress cannot mask a stall (provider seeks
+  never reset the stall clock). A
+  native live stream ticks at 1 s (a late `live: true` upgrades the native
+  watchdog to the 1 s fast path, folding the pre-upgrade gap, and downgrades on
+  `EXT-X-ENDLIST`): at `liveStallNudgeMs` (4000) of stalled time
   `nudgeNativeLiveStall()` seeks to the sync position, reusing the clamp of
   `rejoinNativeLiveEdge()`, once per episode (and arms the ceiling), and at 15 s
   the stall hands off to `maybeScheduleReconnect()`. Suspension tolerance is
   `max(2 x tick, 10 s)`, for the check and for the ceiling timer.
+- Reloads reconcile aborted seeks and refused resumes so state never drifts from
+  the element. Aborted seeks are silently reconciled (`seeking: false`, no
+  `playback:seeked`) when `!video.seeking` on `loadedmetadata`, `playing`,
+  `MANIFEST_PARSED` or source release (and on terminal stall teardown).
+  Post-reload `play()` refusal across reconnect, native recovery, retry resume
+  and provider switches logs at info (never emits `playback:blocked` or
+  `playback:pause`) and syncs `playing: false`, `paused: true`,
+  `waiting: false`, `buffering: false` and `playbackState` (`'paused'` or
+  `'ready'`).
 - Native load has an attach half (`attachNative()`: element handlers and
   media-type evidence) and a fetch half (`fetchNative()`: `src`, the
   `loadTimeoutMs` watchdog, `loadedmetadata`). `loadNative()` runs both.
