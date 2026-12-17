@@ -5,9 +5,11 @@
  * Usage: node scripts/release-notify.mjs [--version <v>] [--dry-run] [--root <dir>]
  *
  * Live mode reads SLACK_RELEASE_WEBHOOK_URL (never printed), GH_TOKEN, REPO and
- * RUN_URL from the environment. --dry-run prints the payload and never reads the
- * webhook secret or touches the network. Dedupe: a `<!-- slack-notified -->`
- * marker in the GitHub release body, written after a successful send.
+ * RUN_URL from the environment. --dry-run prints the payload, never reads the
+ * webhook secret and never posts to Slack; with GH_TOKEN set it reads the GitHub
+ * release through `gh` to report the dedupe marker (unset GH_TOKEN for an
+ * offline preview). Dedupe: a `<!-- slack-notified -->` marker in the GitHub
+ * release body, written after a successful send.
  */
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
