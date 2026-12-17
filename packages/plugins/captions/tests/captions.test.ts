@@ -872,6 +872,1671 @@ describe('destroy', () => {
   });
 });
 
+/**
+ * Native pause release: the HLS provider removes `src`, and the play that
+ * follows reloads the same source and emits `media:loaded` marked
+ * `reason: 'native-pause-resume'`. The viewer's caption choice survives it.
+ */
+describe('native pause resume', () => {
+  const SRC = 'https://example.com/live.m3u8';
+  const SOURCES = [
+    { language: 'en', label: 'English', src: 'en.vtt' },
+    { language: 'es', label: 'Spanish', src: 'es.vtt' },
+  ];
+  /** The same sources with English marked as the integrator's default. */
+  const WITH_DEFAULT = [{ ...SOURCES[0], default: true }, SOURCES[1]];
+
+  interface FakeTrack {
+    kind: string;
+    label: string;
+    language: string;
+    mode: string;
+  }
+
+  const native = (label: string, language: string, mode = 'disabled'): FakeTrack => ({
+    kind: 'subtitles',
+    label,
+    language,
+    mode,
+  });
+
+  /**
+   * A plugin on a stateful mock API, over a `<video>` whose TextTrackList is
+   * the browser's own renditions followed by one track per `<track>` child,
+   * with `src` and `readyState` the test controls.
+   */
+  const harness = (
+    config: Parameters<typeof createCaptionsPlugin>[0] = {},
+    options: { renditions?: FakeTrack[]; syncChange?: boolean } = {},
+  ) => {
+    const api = createMockApi();
+    const video = api.video;
+    const state: Record<string, unknown> = {};
+    const watchers: Array<(key: string, value: unknown) => void> = [];
+    api.setState.mockImplementation((key: string, value: unknown) => {
+      state[key] = value;
+      for (const watch of [...watchers]) watch(key, value);
+    });
+    api.getState.mockImplementation((key: string) => state[key] ?? null);
+
+    const handlers: Record<string, (payload?: unknown) => void> = {};
+    api.on.mockImplementation((event: string, cb: (payload?: unknown) => void) => {
+      handlers[event] = cb;
+      return vi.fn();
+    });
+    api.getPlugin.mockReturnValue({ getHlsInstance: () => null, isNativeHLS: () => true });
+
+    const renditions = [...(options.renditions ?? [])];
+    const target = new EventTarget();
+    const onModeWrite: Array<(track: FakeTrack, mode: string) => void> = [];
+    const observed = new WeakSet<FakeTrack>();
+
+    /** Make `mode` observable: a hook per write, and optionally a sync `change`. */
+    const observable = (track: FakeTrack): FakeTrack => {
+      if (observed.has(track)) return track;
+      observed.add(track);
+      let mode = track.mode;
+      Object.defineProperty(track, 'mode', {
+        get: () => mode,
+        set: (value: string) => {
+          if (value === mode) return;
+          mode = value;
+          if (options.syncChange) target.dispatchEvent(new Event('change'));
+          for (const hook of [...onModeWrite]) hook(track, value);
+        },
+        configurable: true,
+        enumerable: true,
+      });
+      return track;
+    };
+    renditions.forEach(observable);
+
+    const trackOf = (el: HTMLTrackElement): FakeTrack => {
+      const existing = (el as unknown as { track?: FakeTrack }).track;
+      if (existing) return existing;
+      const created = observable({ kind: el.kind, label: el.label, language: el.srclang, mode: 'disabled' });
+      Object.defineProperty(el, 'track', { value: created, configurable: true });
+      return created;
+    };
+    const all = (): FakeTrack[] => [
+      ...renditions,
+      // The element in the container now: a test may have replaced it
+      ...Array.from(api.container.querySelector('video')!.querySelectorAll('track')).map(trackOf),
+    ];
+    const makeList = () =>
+      new Proxy(
+        {
+          addEventListener: target.addEventListener.bind(target),
+          removeEventListener: target.removeEventListener.bind(target),
+        },
+        {
+          get(base, prop, receiver) {
+            if (prop === 'length') return all().length;
+            if (typeof prop === 'string' && /^\d+$/.test(prop)) return all()[Number(prop)];
+            return Reflect.get(base, prop, receiver);
+          },
+        },
+      );
+    Object.defineProperty(video, 'textTracks', { value: makeList(), configurable: true });
+
+    let readyState = 1;
+    Object.defineProperty(video, 'readyState', { get: () => readyState, configurable: true });
+    video.setAttribute('src', SRC);
+
+    const plugin = createCaptionsPlugin({ persistStyle: false, ...config });
+    plugin.init(api);
+
+    const loaded = (extra: Record<string, unknown> = {}): void => {
+      handlers['media:loaded']({ src: SRC, type: 'application/x-mpegURL', ...extra });
+    };
+    const fire = (type: 'addtrack' | 'removetrack' | 'change'): void => {
+      target.dispatchEvent(new Event(type));
+    };
+    const find = (label: string): FakeTrack => all().find((t) => t.label === label)!;
+    const writeRawModes = (label: string | null): void => {
+      const wanted = label === null ? null : find(label);
+      const writes = all();
+      const sync = options.syncChange;
+      options.syncChange = false;
+      for (const track of writes) track.mode = track === wanted ? 'showing' : 'disabled';
+      options.syncChange = sync;
+    };
+
+    return {
+      api,
+      video,
+      plugin,
+      handlers,
+      renditions,
+      watchers,
+      onModeWrite,
+      fire,
+      find,
+      all,
+      loaded,
+      /** An ordinary load. */
+      load: () => loaded(),
+      idOf: (label: string): string => `track-${all().findIndex((t) => t.label === label)}`,
+      /** The viewer picks through the player's own UI. */
+      select(label: string | null): void {
+        handlers['track:text']({ trackId: label === null ? null : this.idOf(label) });
+      },
+      element: (src: string): HTMLTrackElement | null => video.querySelector(`track[src="${src}"]`),
+      showing: (): string[] => all().filter((t) => t.mode === 'showing').map((t) => t.label),
+      current: (): string | null =>
+        (state.currentTextTrack as { label: string } | null | undefined)?.label ?? null,
+      activeInState: (): string[] =>
+        ((state.textTracks ?? []) as Array<{ label: string; active: boolean }>)
+          .filter((t) => t.active)
+          .map((t) => t.label),
+      /** Set modes externally while holding `change`. */
+      hold(label: string | null): void {
+        writeRawModes(label);
+      },
+      /** A settled change the plugin did not make: Safari's own subtitle menu. */
+      browser(label: string | null): void {
+        writeRawModes(label);
+        fire('change');
+      },
+      /** Control `video.readyState` directly. */
+      setReadyState(next: number): void {
+        readyState = next;
+      },
+      /** Replace `video.textTracks` with a distinct TextTrackList identity without `emptied`. */
+      replaceList(): TextTrackList {
+        const nextList = makeList() as unknown as TextTrackList;
+        Object.defineProperty(video, 'textTracks', { value: nextList, configurable: true });
+        return nextList;
+      },
+      /** Replace `video`'s `src` attribute without firing `emptied`. */
+      replaceResource(nextSrc: string): void {
+        video.setAttribute('src', nextSrc);
+      },
+      /** The pause release: `src` gone, metadata lost. */
+      release(): void {
+        video.removeAttribute('src');
+        readyState = 0;
+        video.dispatchEvent(new Event('emptied'));
+      },
+      /** The refetch up to its metadata, with the browser dropping all modes. */
+      refetch(clear = true): void {
+        video.setAttribute('src', SRC);
+        readyState = 1;
+        if (clear) for (const track of all()) track.mode = 'disabled';
+      },
+      resume(): void {
+        loaded({ reason: 'native-pause-resume' });
+      },
+      /** The whole cycle: release, refetch with modes cleared, marked load. */
+      pauseResume(): void {
+        this.release();
+        this.refetch();
+        this.resume();
+      },
+      /** Insert a rendition into the list without firing `addtrack` yet. */
+      insert(track: FakeTrack, at: 'start' | 'end' = 'end'): FakeTrack {
+        observable(track);
+        if (at === 'start') renditions.unshift(track);
+        else renditions.push(track);
+        return track;
+      },
+      /** A rendition the browser discovers later. */
+      discover(track: FakeTrack, at: 'start' | 'end' = 'end'): FakeTrack {
+        this.insert(track, at);
+        fire('addtrack');
+        return track;
+      },
+    };
+  };
+
+  describe('the viewer’s choice survives', () => {
+    it('keeps the surviving external node for a manual choice with no default', () => {
+      const h = harness({ sources: SOURCES });
+      h.load();
+      h.select('Spanish');
+      const node = h.element('es.vtt');
+
+      h.pauseResume();
+
+      expect(h.element('es.vtt')).toBe(node);
+      expect(h.video.querySelectorAll('track')).toHaveLength(2);
+      expect(h.showing()).toEqual(['Spanish']);
+      expect(h.current()).toBe('Spanish');
+      expect(h.activeInState()).toEqual(['Spanish']);
+    });
+
+    it('shows a retained default node again', () => {
+      const h = harness({ sources: WITH_DEFAULT });
+      h.load();
+      const node = h.element('en.vtt');
+
+      h.pauseResume();
+
+      expect(h.element('en.vtt')).toBe(node);
+      expect(h.showing()).toEqual(['English']);
+    });
+
+    // Compatibility guard: a rebuild passes this too
+    it('shows a lost external default again, by source', () => {
+      const h = harness({ sources: WITH_DEFAULT });
+      h.load();
+      h.release();
+      h.element('en.vtt')!.remove();
+      h.refetch();
+      h.resume();
+
+      expect(h.video.querySelectorAll('track')).toHaveLength(2);
+      expect(h.showing()).toEqual(['English']);
+    });
+
+    it('repairs a lost external node and keeps the explicit choice of its source', () => {
+      const h = harness({ sources: SOURCES });
+      h.load();
+      h.select('Spanish');
+      h.release();
+      h.element('es.vtt')!.remove();
+      h.refetch();
+      h.resume();
+
+      expect(h.element('es.vtt')).not.toBeNull();
+      expect(h.showing()).toEqual(['Spanish']);
+    });
+
+    it('keeps Off over a default', () => {
+      const h = harness({ sources: WITH_DEFAULT });
+      h.load();
+      h.select(null);
+
+      h.pauseResume();
+
+      expect(h.showing()).toEqual([]);
+      expect(h.current()).toBeNull();
+    });
+
+    it('keeps an explicit choice over a default', () => {
+      const h = harness({ sources: WITH_DEFAULT });
+      h.load();
+      h.select('Spanish');
+
+      h.pauseResume();
+
+      expect(h.showing()).toEqual(['Spanish']);
+    });
+
+    it('records a choice made while the source is released', () => {
+      const h = harness({ sources: WITH_DEFAULT });
+      h.load();
+      h.release();
+      h.select(null);
+      h.refetch(false);
+      h.resume();
+
+      expect(h.showing()).toEqual([]);
+    });
+
+    it('follows the chosen resource, not its index, when the list shifts', () => {
+      const h = harness({ sources: SOURCES });
+      h.load();
+      h.select('English');
+      h.release();
+      // A new rendition takes the index the choice had
+      h.discover(native('Native French', 'fr'), 'start');
+      h.refetch();
+      h.resume();
+
+      expect(h.showing()).toEqual(['English']);
+      expect(h.current()).toBe('English');
+    });
+
+    it('restores an explicit native choice while its object survives', () => {
+      const h = harness({}, { renditions: [native('French', 'fr'), native('German', 'de')] });
+      h.load();
+      h.select('German');
+
+      h.pauseResume();
+
+      expect(h.showing()).toEqual(['German']);
+    });
+
+    it('yields to the browser when an explicit native choice is replaced', () => {
+      const h = harness(
+        { sources: SOURCES, autoSelect: true, defaultLanguage: 'en' },
+        { renditions: [native('French', 'fr')] },
+      );
+      h.load();
+      h.select('French');
+      h.release();
+      h.renditions.splice(0, 1);
+      h.refetch();
+      const replacement = h.discover(native('French', 'fr', 'showing'));
+      h.resume();
+
+      expect(replacement.mode).toBe('showing');
+      expect(h.showing()).toEqual(['French']);
+    });
+  });
+
+  describe('browser ownership', () => {
+    it('restores a settled native switch away from the default', () => {
+      const h = harness({ sources: WITH_DEFAULT });
+      h.load();
+      h.browser('Spanish');
+
+      h.pauseResume();
+
+      expect(h.showing()).toEqual(['Spanish']);
+    });
+
+    it('records a native Off with no default, and holds it against a delayed show', () => {
+      const h = harness({ sources: SOURCES });
+      h.load();
+      h.select('English');
+      h.browser(null);
+
+      h.pauseResume();
+      expect(h.showing()).toEqual([]);
+
+      const late = h.discover(native('Late', 'fr'));
+      late.mode = 'showing';
+      h.fire('change');
+
+      expect(h.showing()).toEqual([]);
+      expect(h.current()).toBeNull();
+    });
+
+    it.each(['emptied', 'lost src'])('does not read modes cleared by a reset (%s) as Off', (how) => {
+      const h = harness({ sources: SOURCES });
+      h.load();
+      h.select('Spanish');
+      if (how === 'emptied') h.release();
+      else h.video.removeAttribute('src');
+      for (const track of h.all()) track.mode = 'disabled';
+      h.fire('change');
+      h.refetch();
+      h.fire('change');
+      h.resume();
+
+      expect(h.showing()).toEqual(['Spanish']);
+    });
+
+    it('does not read the removal of the showing track as Off', () => {
+      const h = harness({ sources: WITH_DEFAULT }, { renditions: [native('French', 'fr')] });
+      h.load();
+      h.browser('French');
+      h.renditions.splice(0, 1);
+      h.fire('removetrack');
+      h.fire('change');
+      // Browser ownership outlives its track: no default comes back
+      h.pauseResume();
+
+      expect(h.showing()).toEqual([]);
+      // And it is not Off: what the browser shows next is left alone
+      h.discover(native('German', 'de', 'showing'));
+      expect(h.showing()).toEqual(['German']);
+    });
+
+    it('keeps defaults off when the track the browser was showing disappears', () => {
+      const h = harness(
+        { autoSelect: true, defaultLanguage: 'en' },
+        { renditions: [native('French', 'fr', 'showing'), native('English', 'en')] },
+      );
+      h.load();
+      h.release();
+      h.renditions.splice(0, 2);
+      h.refetch();
+      h.resume();
+      h.discover(native('English', 'en'));
+
+      expect(h.showing()).toEqual([]);
+    });
+
+    it('lets a showing browser track suppress a lost native default', () => {
+      const h = harness(
+        { autoSelect: true, defaultLanguage: 'en' },
+        { renditions: [native('English', 'en')] },
+      );
+      h.load();
+      h.release();
+      h.renditions.splice(0, 1);
+      h.refetch();
+      h.renditions.push(native('French', 'fr', 'showing'), native('English', 'en'));
+      h.resume();
+
+      expect(h.showing()).toEqual(['French']);
+    });
+
+    it('reapplies the policy to a lost native default once, on late discovery', () => {
+      const h = harness(
+        { autoSelect: true, defaultLanguage: 'en' },
+        { renditions: [native('English', 'en')] },
+      );
+      h.load();
+      h.release();
+      h.renditions.splice(0, 1);
+      h.refetch();
+      h.resume();
+      h.discover(native('French', 'fr'));
+      const first = h.discover(native('English', 'en'));
+
+      expect(first.mode).toBe('showing');
+      first.mode = 'disabled';
+      h.fire('removetrack');
+      expect(h.showing()).toEqual([]);
+    });
+
+    it('lets a later settled change supersede a restored choice', () => {
+      const h = harness({ sources: WITH_DEFAULT });
+      h.load();
+      h.select(null);
+      h.pauseResume();
+      h.browser('Spanish');
+
+      h.pauseResume();
+
+      expect(h.showing()).toEqual(['Spanish']);
+    });
+
+    it('infers nothing from its own mode writes', () => {
+      const h = harness({ sources: WITH_DEFAULT }, { syncChange: true });
+      h.load();
+      // Disabling English before showing Spanish passes through "none showing"
+      h.select('Spanish');
+
+      h.pauseResume();
+
+      expect(h.showing()).toEqual(['Spanish']);
+    });
+  });
+
+  describe('automatic shows while a choice is current', () => {
+    it.each([
+      ['an explicit external choice', 'Spanish', ['Spanish']],
+      ['Off', null, []],
+    ] as const)('holds %s against late renditions', (_name, choice, expected) => {
+      const h = harness({ sources: SOURCES });
+      h.load();
+      h.select(choice);
+      h.pauseResume();
+
+      h.discover(native('Shown on arrival', 'fr', 'showing'));
+      expect(h.showing()).toEqual(expected);
+
+      const delayed = h.discover(native('Shown later', 'de'));
+      delayed.mode = 'showing';
+      h.fire('change');
+      expect(h.showing()).toEqual(expected);
+      expect(h.activeInState()).toEqual(expected);
+
+      h.pauseResume();
+      expect(h.showing()).toEqual(expected);
+    });
+  });
+
+  // The browser does not say who showed a track, so the late-show fence only
+  // stands where a marked resume is evidence that tracks are being rebuilt
+  describe('the scope of the late-show fence', () => {
+    type Harness = ReturnType<typeof harness>;
+
+    /** The viewer picks a disabled track in the browser's menu. */
+    const menuPickOfLate = (h: Harness, label = 'Late'): void => {
+      h.discover(native(label, 'fr'));
+      h.browser(label);
+    };
+
+    it.each([
+      ['an explicit choice', (h: Harness) => h.select('Spanish')],
+      ['an explicit Off', (h: Harness) => h.select(null)],
+      [
+        'a browser Off',
+        (h: Harness) => {
+          h.select('Spanish');
+          h.browser(null);
+        },
+      ],
+    ])(
+      'honours the first menu pick of a track found during ordinary playback, over %s',
+      (_name, choose) => {
+        const h = harness({ sources: SOURCES });
+        h.load();
+        choose(h);
+
+        menuPickOfLate(h);
+
+        expect(h.showing()).toEqual(['Late']);
+        expect(h.current()).toBe('Late');
+        expect(h.activeInState()).toEqual(['Late']);
+
+        h.pauseResume();
+        expect(h.showing()).toEqual(['Late']);
+      },
+    );
+
+    it('does not fence, after a resume, a track found during ordinary playback', () => {
+      const h = harness({ sources: SOURCES });
+      h.load();
+      h.select('Spanish');
+      h.discover(native('Late', 'fr'));
+
+      h.pauseResume();
+      h.browser('Late');
+
+      expect(h.showing()).toEqual(['Late']);
+    });
+
+    it('ends with the next ordinary load', () => {
+      const h = harness({ sources: SOURCES });
+      h.load();
+      h.pauseResume();
+
+      // An ordinary reload of the same source, with its reset and metadata
+      h.release();
+      h.refetch();
+      h.video.dispatchEvent(new Event('loadedmetadata'));
+      h.load();
+      h.select('Spanish');
+      menuPickOfLate(h);
+
+      expect(h.showing()).toEqual(['Late']);
+    });
+
+    // hls.js can reset the element (media recovery) with no media:loaded after
+    it('is not raised by a reset and metadata that no marked load follows', () => {
+      const h = harness({ sources: SOURCES });
+      const hls = fakeHlsPlugin([]);
+      h.api.getPlugin.mockReturnValue(hls.plugin);
+      h.load();
+      h.select(null);
+
+      h.video.dispatchEvent(new Event('emptied'));
+      h.video.dispatchEvent(new Event('loadedmetadata'));
+      const rebuilt = h.discover(native('Rebuilt', 'fr', 'showing'));
+
+      expect(rebuilt.mode).toBe('showing');
+      expect(h.current()).toBe('Rebuilt');
+    });
+
+    it('holds the choice against a track found during the reset a marked load ends', () => {
+      const h = harness({ sources: SOURCES });
+      h.load();
+      h.select('Spanish');
+      h.release();
+      h.refetch();
+      const rebuilt = h.discover(native('Rebuilt', 'fr'));
+      h.resume();
+
+      rebuilt.mode = 'showing';
+      h.fire('change');
+
+      expect(h.showing()).toEqual(['Spanish']);
+    });
+
+    // The ambiguity that remains: during a resume, a menu pick of a newly found
+    // track looks the same as its automatic show. The next pick settles it
+    it('takes the first show during a resume as automatic, and honours the next', () => {
+      const h = harness({ sources: SOURCES });
+      h.load();
+      h.select('Spanish');
+      h.pauseResume();
+
+      menuPickOfLate(h);
+      expect(h.showing()).toEqual(['Spanish']);
+
+      h.browser('Late');
+      expect(h.showing()).toEqual(['Late']);
+
+      h.pauseResume();
+      expect(h.showing()).toEqual(['Late']);
+    });
+  });
+
+  describe('fresh setup', () => {
+    // Compatibility guards: each of these passes with a rebuild too
+    it.each([
+      ['an ordinary load', (h: ReturnType<typeof harness>) => h.load()],
+      [
+        'a marked load for another source',
+        (h: ReturnType<typeof harness>) =>
+          h.loaded({ src: 'https://example.com/other.m3u8', reason: 'native-pause-resume' }),
+      ],
+      [
+        'a marked load after a load request',
+        (h: ReturnType<typeof harness>) => {
+          h.handlers['media:load-request']();
+          h.resume();
+        },
+      ],
+      [
+        'a marked load on a replaced element',
+        (h: ReturnType<typeof harness>) => {
+          const next = document.createElement('video');
+          Object.defineProperty(next, 'textTracks', { value: h.video.textTracks });
+          next.append(...Array.from(h.video.children));
+          h.video.replaceWith(next);
+          h.resume();
+        },
+      ],
+    ])('selects the default again after %s', (_name, act) => {
+      const h = harness({ sources: WITH_DEFAULT });
+      h.load();
+      h.select(null);
+
+      act(h);
+
+      const active = h.activeInState();
+      expect(active).toEqual(['English']);
+    });
+
+    it('ignores hls.js callbacks left from an earlier attachment', () => {
+      const h = harness();
+      const hls = fakeHlsPlugin([{ id: 0, name: 'English', lang: 'en', url: 'en.m3u8' }]);
+      h.api.getPlugin.mockReturnValue(hls.plugin);
+      h.load();
+      h.handlers['media:load-request']();
+      h.api.setState.mockClear();
+
+      hls.fire('hlsSubtitleTracksUpdated');
+      hls.fire('hlsSubtitleTrackSwitch');
+
+      expect(h.api.setState).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('ordering', () => {
+    it('lets Off chosen while textTracks publishes win over the snapshot being written', () => {
+      const h = harness({}, { renditions: [native('French', 'fr', 'showing')] });
+      h.load();
+      h.release();
+      h.refetch(false);
+      let chose = false;
+      h.watchers.push((key, value) => {
+        if (chose || key !== 'textTracks') return;
+        if (!(value as Array<{ active: boolean }>).some((t) => t.active)) return;
+        chose = true;
+        h.handlers['track:text']({ trackId: null });
+      });
+
+      h.resume();
+
+      expect(chose).toBe(true);
+      expect(h.showing()).toEqual([]);
+      expect(h.activeInState()).toEqual([]);
+      expect(h.current()).toBeNull();
+    });
+
+    it('lets Off chosen during a restoring mode write win', () => {
+      const h = harness({ sources: SOURCES });
+      h.load();
+      h.select('Spanish');
+      h.release();
+      h.refetch();
+      let chose = false;
+      h.onModeWrite.push((_track, mode) => {
+        if (chose || mode !== 'showing') return;
+        chose = true;
+        h.handlers['track:text']({ trackId: null });
+      });
+
+      h.resume();
+
+      expect(chose).toBe(true);
+      expect(h.showing()).toEqual([]);
+      expect(h.activeInState()).toEqual([]);
+      expect(h.current()).toBeNull();
+
+      h.pauseResume();
+      expect(h.showing()).toEqual([]);
+    });
+
+    it('abandons a resume whose state write requests another load', () => {
+      const h = harness({ sources: SOURCES });
+      h.load();
+      h.select('Spanish');
+      h.release();
+      h.refetch();
+      let requested = false;
+      h.watchers.push((key) => {
+        if (requested || key !== 'textTracks') return;
+        requested = true;
+        h.handlers['media:load-request']();
+      });
+
+      h.resume();
+
+      expect(requested).toBe(true);
+      expect(h.video.querySelectorAll('track')).toHaveLength(0);
+      expect(h.activeInState()).toEqual([]);
+      expect(h.current()).toBeNull();
+    });
+
+    it.each([
+      ['discovered before owned write', 'before', false],
+      ['discovered after owned write', 'after', false],
+      ['with synchronous change during owned write', 'before', true],
+    ] as const)(
+      'honours the first settled native pick of a late track after player show then Off (%s)',
+      (_name, discovery, syncChange) => {
+        const h = harness({ sources: SOURCES }, { syncChange });
+        h.load();
+        h.select('Spanish');
+        h.pauseResume();
+
+        if (discovery === 'before') h.discover(native('Late', 'fr'));
+        else h.insert(native('Late', 'fr'));
+
+        h.select('Late');
+        expect(h.showing()).toEqual(['Late']);
+        expect(h.activeInState()).toEqual(['Late']);
+        expect(h.current()).toBe('Late');
+
+        // Choose Off before queued addtrack/change delivery
+        h.select(null);
+        if (discovery === 'after') h.fire('addtrack');
+        h.fire('change');
+
+        expect(h.showing()).toEqual([]);
+        expect(h.activeInState()).toEqual([]);
+        expect(h.current()).toBeNull();
+
+        h.browser('Late');
+        expect(h.showing()).toEqual(['Late']);
+        expect(h.activeInState()).toEqual(['Late']);
+        expect(h.current()).toBe('Late');
+      },
+    );
+
+    it.each([
+      ['with addtrack and change held', true],
+      ['with only change held after discovery', false],
+    ] as const)(
+      'honours the first settled native pick of a late track sampled showing before player Off (%s)',
+      (_name, holdAddtrack) => {
+        const h = harness({ sources: SOURCES });
+        h.load();
+        h.select('Spanish');
+        h.pauseResume();
+
+        const late = holdAddtrack
+          ? h.insert(native('Late', 'fr'))
+          : h.discover(native('Late', 'fr'));
+        late.mode = 'showing';
+
+        // writeModes observes the settled showing mode before disabling it
+        h.select(null);
+        if (holdAddtrack) h.fire('addtrack');
+        h.fire('change');
+
+        expect(h.showing()).toEqual([]);
+        expect(h.activeInState()).toEqual([]);
+        expect(h.current()).toBeNull();
+
+        h.browser('Late');
+        expect(h.showing()).toEqual(['Late']);
+        expect(h.activeInState()).toEqual(['Late']);
+        expect(h.current()).toBe('Late');
+      },
+    );
+
+    it.each([
+      ['viewer Spanish', 'Spanish', ['Spanish']],
+      ['viewer Off', null, []],
+    ] as const)(
+      'corrects a reset-time auto-show of a known late track under %s and still accepts its first settled pick',
+      (_name, standing, expected) => {
+        const h = harness({ sources: SOURCES });
+        h.load();
+        h.select('Spanish');
+        h.pauseResume();
+
+        const late = h.discover(native('Late', 'fr'));
+        h.select('Late');
+        h.select(standing);
+
+        h.release();
+        h.refetch();
+        late.mode = 'showing';
+        h.fire('change');
+
+        // Corrected during reset before marked completion
+        expect(h.showing()).toEqual(expected);
+        expect(h.activeInState()).toEqual(expected);
+        expect(h.current()).toBe(standing);
+
+        h.resume();
+        expect(h.showing()).toEqual(expected);
+        expect(h.activeInState()).toEqual(expected);
+        expect(h.current()).toBe(standing);
+
+        // Prior show evidence survived the same-resource marked reset
+        h.browser('Late');
+        expect(h.showing()).toEqual(['Late']);
+        expect(h.activeInState()).toEqual(['Late']);
+        expect(h.current()).toBe('Late');
+      },
+    );
+
+    it.each([
+      ['viewer Spanish', 'Spanish', ['Spanish']],
+      ['viewer Off', null, []],
+    ] as const)(
+      'clears prior-show history on fresh setup when the same object returns late (%s)',
+      (_name, standing, expected) => {
+        const h = harness({ sources: SOURCES });
+        h.load();
+        h.select('Spanish');
+        h.pauseResume();
+
+        const late = h.discover(native('Late', 'fr'));
+        h.select('Late');
+
+        // Omit that object at fresh setup
+        h.renditions.splice(0, h.renditions.length);
+        h.load();
+        h.select(standing);
+        h.pauseResume();
+
+        // Reintroduce the exact same TextTrack object late
+        late.mode = 'disabled';
+        h.discover(late);
+        h.browser('Late');
+
+        expect(h.showing()).toEqual(expected);
+        expect(h.activeInState()).toEqual(expected);
+        expect(h.current()).toBe(standing);
+
+        h.browser('Late');
+        expect(h.showing()).toEqual(['Late']);
+        expect(h.activeInState()).toEqual(['Late']);
+        expect(h.current()).toBe('Late');
+      },
+    );
+
+    it.each([
+      ['during emptied (unsettled)', 'emptied', false],
+      ['after refetch before marked completion (awaitingLoad)', 'refetched', false],
+      ['after refetch with reset-time addtrack before marked completion', 'refetched', true],
+    ] as const)(
+      'confers no prior-show evidence on an unsampled or reset-time browser show (%s)',
+      (_name, stage, withAddtrack) => {
+        const h = harness({ sources: SOURCES });
+        h.load();
+        h.select('Spanish');
+        h.release();
+        if (stage === 'refetched') h.refetch();
+
+        const late = withAddtrack
+          ? h.discover(native('Late', 'fr', 'showing'))
+          : h.insert(native('Late', 'fr', 'showing'));
+        expect(late).toBeDefined();
+
+        // Choosing Off before marked completion must not sample reset-time showing as evidence
+        h.select(null);
+        if (stage === 'emptied') h.refetch();
+        h.resume();
+
+        expect(h.showing()).toEqual([]);
+        expect(h.activeInState()).toEqual([]);
+        expect(h.current()).toBeNull();
+
+        // First settled show is suppressed
+        h.browser('Late');
+        expect(h.showing()).toEqual([]);
+        expect(h.activeInState()).toEqual([]);
+        expect(h.current()).toBeNull();
+
+        // Next eligible settled pick is accepted
+        h.browser('Late');
+        expect(h.showing()).toEqual(['Late']);
+        expect(h.activeInState()).toEqual(['Late']);
+        expect(h.current()).toBe('Late');
+      },
+    );
+
+    it.each(['addtrack', 'removetrack'] as const)(
+      'preserves a known late native pick across a held %s without premature adoption until change',
+      (listEvent) => {
+        const prepare = () => {
+          const h = harness({ sources: SOURCES });
+          h.load();
+          h.select('Spanish');
+          h.pauseResume();
+
+          if (listEvent === 'removetrack') h.discover(native('Other', 'de'));
+          const late = h.discover(native('Late', 'fr'));
+          h.select('Late');
+          h.select(null);
+          h.fire('change');
+
+          // Viewer picks Late natively, with change held behind a list event
+          late.mode = 'showing';
+          const writes: Array<{ label: string; mode: string }> = [];
+          h.onModeWrite.push((track, mode) => writes.push({ label: track.label, mode }));
+
+          if (listEvent === 'addtrack') {
+            h.insert(native('Other', 'de'));
+            h.fire('addtrack');
+          } else {
+            const idx = h.renditions.findIndex((t) => t.label === 'Other');
+            h.renditions.splice(idx, 1);
+            h.fire('removetrack');
+          }
+
+          return { h, writes };
+        };
+
+        // Replay before `change`: standing choice must still be Off
+        const beforeChange = prepare();
+        expect(beforeChange.h.showing()).toEqual(['Late']);
+        expect(beforeChange.h.activeInState()).toEqual(['Late']);
+        expect(beforeChange.h.current()).toBe('Late');
+        expect(beforeChange.writes).toEqual([]);
+        beforeChange.h.pauseResume();
+        expect(beforeChange.h.showing()).toEqual([]);
+        expect(beforeChange.h.activeInState()).toEqual([]);
+        expect(beforeChange.h.current()).toBeNull();
+
+        // Main run: firing `change` adopts Late with zero correction writes
+        const main = prepare();
+        expect(main.writes).toEqual([]);
+        main.h.fire('change');
+        expect(main.writes).toEqual([]);
+        expect(main.h.showing()).toEqual(['Late']);
+        expect(main.h.activeInState()).toEqual(['Late']);
+        expect(main.h.current()).toBe('Late');
+
+        main.h.pauseResume();
+        expect(main.h.showing()).toEqual(['Late']);
+        expect(main.h.activeInState()).toEqual(['Late']);
+        expect(main.h.current()).toBe('Late');
+      },
+    );
+
+    it('keeps Off on reentrant Off during writeModes while recording evidence for the reached late show', () => {
+      const h = harness({ sources: SOURCES });
+      h.load();
+      h.select('Spanish');
+      h.pauseResume();
+
+      const late = h.discover(native('Late', 'fr'));
+      let intercepted = false;
+      h.onModeWrite.push((track, mode) => {
+        if (intercepted || track !== late || mode !== 'showing') return;
+        intercepted = true;
+        h.select(null);
+      });
+
+      h.select('Late');
+      h.fire('change');
+
+      expect(intercepted).toBe(true);
+      expect(h.showing()).toEqual([]);
+      expect(h.activeInState()).toEqual([]);
+      expect(h.current()).toBeNull();
+
+      // `Late` was reached before the callback superseded it, so its first settled pick qualifies
+      h.browser('Late');
+      expect(h.showing()).toEqual(['Late']);
+      expect(h.activeInState()).toEqual(['Late']);
+      expect(h.current()).toBe('Late');
+    });
+
+    it('confers no prior-show evidence when writeModes is superseded before reaching the target late track', () => {
+      const h = harness({ sources: SOURCES });
+      h.load();
+      h.select('Spanish');
+      h.pauseResume();
+
+      const first = h.discover(native('First', 'de'), 'start');
+      h.select('First');
+      const late = h.discover(native('Late', 'fr'), 'end');
+      let intercepted = false;
+      h.onModeWrite.push((track, mode) => {
+        if (intercepted || track !== first || mode !== 'disabled') return;
+        intercepted = true;
+        h.select(null);
+      });
+
+      h.select('Late');
+      h.fire('change');
+
+      expect(intercepted).toBe(true);
+      expect(late.mode).toBe('disabled');
+      expect(h.showing()).toEqual([]);
+      expect(h.activeInState()).toEqual([]);
+      expect(h.current()).toBeNull();
+
+      // `Late` was only nominated, never reached: first settled show is suppressed, next qualifies
+      h.browser('Late');
+      expect(h.showing()).toEqual([]);
+      expect(h.activeInState()).toEqual([]);
+      expect(h.current()).toBeNull();
+
+      h.browser('Late');
+      expect(h.showing()).toEqual(['Late']);
+      expect(h.activeInState()).toEqual(['Late']);
+      expect(h.current()).toBe('Late');
+    });
+
+    describe('list or resource mismatch without emptied (HEI-SCARLETT-111)', () => {
+      const OTHER_SRC = 'https://example.com/other.m3u8';
+      const REPLACEMENTS = [
+        ['replaced TextTrackList', (h: ReturnType<typeof harness>) => void h.replaceList()],
+        ['replaced src', (h: ReturnType<typeof harness>) => h.replaceResource(OTHER_SRC)],
+      ] as const;
+
+      it.each(REPLACEMENTS)(
+        'keeps Off and does not adopt an unknown auto-show across addtrack and change before media:loaded (%s)',
+        (kind, replace) => {
+          const h = harness({ sources: SOURCES });
+          h.load();
+          h.select(null);
+          h.pauseResume();
+
+          // readyState stays 1 and no emptied fires
+          replace(h);
+
+          const auto = h.discover(native('Auto', 'fr', 'showing'));
+          expect(h.showing()).toEqual([]);
+          expect(h.activeInState()).toEqual([]);
+          expect(h.current()).toBeNull();
+
+          auto.mode = 'showing';
+          h.fire('change');
+          expect(h.showing()).toEqual([]);
+          expect(h.activeInState()).toEqual([]);
+          expect(h.current()).toBeNull();
+
+          if (kind === 'replaced TextTrackList') {
+            h.resume();
+            expect(h.showing()).toEqual([]);
+            expect(h.activeInState()).toEqual([]);
+            expect(h.current()).toBeNull();
+          }
+        },
+      );
+
+      it.each(REPLACEMENTS)(
+        'does not trust a %s when selectTrack runs before any list event',
+        (_kind, replace) => {
+          const h = harness({ sources: SOURCES });
+          h.load();
+          h.select('Spanish');
+          h.pauseResume();
+
+          replace(h);
+          // Viewer chooses Off immediately after replacement, before any list event
+          h.select(null);
+
+          const auto = h.discover(native('Auto', 'fr', 'showing'));
+          expect(h.showing()).toEqual([]);
+          expect(h.activeInState()).toEqual([]);
+          expect(h.current()).toBeNull();
+
+          auto.mode = 'showing';
+          h.fire('change');
+          expect(h.showing()).toEqual([]);
+          expect(h.activeInState()).toEqual([]);
+          expect(h.current()).toBeNull();
+        },
+      );
+
+      it.each(REPLACEMENTS)(
+        'does not trust a %s on loadedmetadata when media:loaded ran at readyState 0',
+        (_kind, replace) => {
+          const h = harness({ sources: SOURCES });
+          h.load();
+          h.select(null);
+          h.release();
+          h.replaceResource(SRC);
+          // readyState is still 0, so baseline starts null at handleMediaLoaded
+          h.resume();
+
+          replace(h);
+          h.setReadyState(1);
+          h.video.dispatchEvent(new Event('loadedmetadata'));
+
+          const auto = h.discover(native('Auto', 'fr', 'showing'));
+          expect(h.showing()).toEqual([]);
+          expect(h.activeInState()).toEqual([]);
+          expect(h.current()).toBeNull();
+
+          auto.mode = 'showing';
+          h.fire('change');
+          expect(h.showing()).toEqual([]);
+          expect(h.activeInState()).toEqual([]);
+          expect(h.current()).toBeNull();
+        },
+      );
+
+      it('does not adopt from loadedmetadata after an ordinary load at readyState 0 when list is replaced', () => {
+        const h = harness({ sources: SOURCES });
+        h.setReadyState(0);
+        h.load();
+        h.select('Spanish');
+
+        h.replaceList();
+        h.setReadyState(1);
+        h.video.dispatchEvent(new Event('loadedmetadata'));
+
+        const auto = h.insert(native('Auto', 'fr'));
+        h.hold('Auto');
+        h.fire('addtrack');
+        auto.mode = 'showing';
+        h.fire('change');
+
+        // Same-source marked load completion restores Spanish and treats Auto as unseen
+        h.resume();
+        expect(h.showing()).toEqual(['Spanish']);
+        expect(h.activeInState()).toEqual(['Spanish']);
+        expect(h.current()).toBe('Spanish');
+
+        h.browser('Auto');
+        expect(h.showing()).toEqual(['Spanish']);
+      });
+    });
+
+    describe('simultaneous qualifying and unwanted late shows', () => {
+      it.each([
+        ['Off', null, []],
+        ['Spanish', 'Spanish', ['Spanish']],
+      ] as const)(
+        'disables only the unknown arrival on addtrack while preserving a known late pick from %s',
+        (_name, standing, standingExpected) => {
+          const prepare = () => {
+            const h = harness({ sources: SOURCES });
+            h.load();
+            h.select('Spanish');
+            h.pauseResume();
+
+            h.discover(native('Late', 'fr'));
+            h.select('Late');
+            h.select(standing);
+            h.fire('change');
+
+            // Known `Late` is picked natively with `change` held, then unknown `Auto` arrives showing
+            h.hold('Late');
+            const auto = h.discover(native('Auto', 'de', 'showing'));
+            return { h, auto };
+          };
+
+          // Before `change`: only Auto is disabled, Late stays showing, standing choice is intact
+          const beforeChange = prepare();
+          expect(beforeChange.auto.mode).toBe('disabled');
+          expect(beforeChange.h.showing()).toEqual(['Late']);
+          expect(beforeChange.h.activeInState()).toEqual(['Late']);
+          expect(beforeChange.h.current()).toBe('Late');
+          beforeChange.h.pauseResume();
+          expect(beforeChange.h.showing()).toEqual(standingExpected);
+          expect(beforeChange.h.activeInState()).toEqual(standingExpected);
+          expect(beforeChange.h.current()).toBe(standing);
+
+          // Firing `change` adopts Late
+          const main = prepare();
+          expect(main.auto.mode).toBe('disabled');
+          main.h.fire('change');
+          expect(main.h.showing()).toEqual(['Late']);
+          expect(main.h.activeInState()).toEqual(['Late']);
+          expect(main.h.current()).toBe('Late');
+
+          main.h.pauseResume();
+          expect(main.h.showing()).toEqual(['Late']);
+          expect(main.h.activeInState()).toEqual(['Late']);
+          expect(main.h.current()).toBe('Late');
+        },
+      );
+
+      it.each([
+        ['Off', null],
+        ['Spanish', 'Spanish'],
+      ] as const)(
+        'disables only the unknown late track on change while adopting the known late pick from %s',
+        (_name, standing) => {
+          const h = harness({ sources: SOURCES });
+          h.load();
+          h.select('Spanish');
+          h.pauseResume();
+
+          h.discover(native('Late', 'fr'));
+          h.select('Late');
+          const auto = h.discover(native('Auto', 'de'));
+          h.select(standing);
+          h.fire('change');
+
+          // Both known `Late` and unknown `Auto` are showing when `change` fires
+          h.hold('Late');
+          auto.mode = 'showing';
+          h.fire('change');
+
+          expect(auto.mode).toBe('disabled');
+          expect(h.showing()).toEqual(['Late']);
+          expect(h.activeInState()).toEqual(['Late']);
+          expect(h.current()).toBe('Late');
+
+          h.pauseResume();
+          expect(h.showing()).toEqual(['Late']);
+          expect(h.activeInState()).toEqual(['Late']);
+          expect(h.current()).toBe('Late');
+        },
+      );
+    });
+
+    it('does not fence a repaired configured <track> source while still fencing unknown native renditions', () => {
+      const h = harness({ sources: SOURCES });
+      h.load();
+      h.select('Spanish');
+      h.release();
+      h.element('en.vtt')!.remove();
+      h.refetch();
+      h.resume();
+
+      // A genuinely new unknown native rendition is still fenced
+      h.discover(native('Unknown', 'fr'));
+      h.browser('Unknown');
+      expect(h.showing()).toEqual(['Spanish']);
+      expect(h.activeInState()).toEqual(['Spanish']);
+      expect(h.current()).toBe('Spanish');
+
+      // The repaired configured English <track> sticks immediately on its first native pick
+      h.browser('English');
+      expect(h.showing()).toEqual(['English']);
+      expect(h.activeInState()).toEqual(['English']);
+      expect(h.current()).toBe('English');
+
+      h.pauseResume();
+      expect(h.showing()).toEqual(['English']);
+      expect(h.activeInState()).toEqual(['English']);
+      expect(h.current()).toBe('English');
+    });
+
+    // Stress pass: seeded interleavings of viewer picks, native menu picks,
+    // independent list/change flushes, split release/refetch/resume cycles,
+    // and late renditions modeled by TextTrack identity.
+    it(
+      'keeps the last choice through seeded random interleavings',
+      () => {
+        let seed = 0x2f6e2b1;
+        const next = (bound: number): number => {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          return (seed >>> 8) % bound;
+        };
+        const LATE_LABELS = ['Late A', 'Late B'] as const;
+        const CHOICES: ReadonlyArray<string | null> = ['English', 'Spanish', ...LATE_LABELS, null];
+
+        for (let run = 0; run < 450; run++) {
+          const runSeed = seed;
+          const hasDefault = Boolean(next(2));
+          const syncChange = Boolean(next(2));
+          const h = harness(
+            { sources: hasDefault ? WITH_DEFAULT : SOURCES },
+            { syncChange },
+          );
+          h.load();
+
+          const enTrack = h.find('English');
+          const esTrack = h.find('Spanish');
+
+          type Phase = 'settled' | 'released' | 'refetched';
+          type ModelChoice = {
+            owner: 'viewer' | 'browser' | 'default';
+            target: FakeTrack | null;
+          } | null;
+
+          let phase: Phase = 'settled';
+          const getPhase = (): Phase => phase;
+          const setPhase = (next: Phase): void => {
+            phase = next;
+          };
+          let reconcilingResume = false;
+          const known = new Set<FakeTrack>([enTrack, esTrack]);
+          const late = new Set<FakeTrack>();
+          const shown = new Set<FakeTrack>(hasDefault ? [enTrack] : []);
+          let modelChoice: ModelChoice = hasDefault
+            ? { owner: 'default', target: enTrack }
+            : null;
+          let expectedModes: FakeTrack[] = hasDefault ? [enTrack] : [];
+          let baselineShowing: FakeTrack[] | null = hasDefault ? [enTrack] : [];
+          let pendingAdd = false;
+          let pendingRemove = false;
+          let pendingChange = false;
+          let rawDirty = false;
+          const trace: string[] = [`init(default=${hasDefault},sync=${syncChange})`];
+
+          const listed = (): FakeTrack[] => h.all();
+          const isSettledNow = (): boolean => getPhase() !== 'released';
+          const awaitingLoadNow = (): boolean => getPhase() !== 'settled';
+          const syncExpectedOrder = (): void => {
+            const active = new Set(expectedModes);
+            expectedModes = listed().filter((t) => active.has(t));
+          };
+          const isEligibleSettled = (): boolean =>
+            !awaitingLoadNow() &&
+            isSettledNow() &&
+            baselineShowing !== null &&
+            baselineShowing.every((t) => listed().includes(t));
+          const isApplicableChoice = (c: ModelChoice): boolean =>
+            c !== null && (c.target === null || listed().includes(c.target));
+          const hasBindingIntent = (): boolean =>
+            reconcilingResume &&
+            modelChoice !== null &&
+            (modelChoice.owner === 'viewer' || modelChoice.target === null) &&
+            isApplicableChoice(modelChoice);
+          const noteLate = (): void => {
+            for (const t of listed()) {
+              if (known.has(t)) continue;
+              known.add(t);
+              if (awaitingLoadNow() || reconcilingResume) late.add(t);
+            }
+          };
+
+          const assertSynced = (): void => {
+            if (rawDirty) return;
+            syncExpectedOrder();
+            const expectedLabels = expectedModes.map((t) => t.label);
+            const expectedCurrent = expectedLabels.at(-1) ?? null;
+            const label = `run ${run} (seed=0x${runSeed.toString(16)}): ${trace.join(' > ')}`;
+            expect(h.showing(), label).toEqual(expectedLabels);
+            expect(h.activeInState(), label).toEqual(expectedLabels);
+            expect(h.current(), label).toBe(expectedCurrent);
+          };
+
+          const ensureLateSeeded = (): void => {
+            for (const label of LATE_LABELS) {
+              if (h.renditions.some((t) => t.label === label)) continue;
+              const at = next(2) ? 'start' : 'end';
+              h.insert(native(label, label === 'Late A' ? 'fr' : 'de'), at);
+              if (next(2)) {
+                trace.push(`discover(${label},${at})`);
+                applyModelEvent('addtrack');
+              } else {
+                pendingAdd = true;
+                trace.push(`insert(${label},${at})`);
+              }
+            }
+          };
+
+          const applyModelSelect = (pick: string | null): void => {
+            const targetTrack = pick === null ? null : h.find(pick);
+            if (isEligibleSettled()) {
+              for (const t of expectedModes) shown.add(t);
+            }
+            if (targetTrack !== null) shown.add(targetTrack);
+            modelChoice = { owner: 'viewer', target: targetTrack };
+            expectedModes = targetTrack ? [targetTrack] : [];
+            h.select(pick);
+            baselineShowing = !awaitingLoadNow() && isSettledNow() ? [...expectedModes] : null;
+            rawDirty = false;
+            assertSynced();
+          };
+
+          const applyModelEvent = (type: 'addtrack' | 'removetrack' | 'change'): void => {
+            const isChange = type === 'change';
+            if (type === 'addtrack') pendingAdd = false;
+            if (type === 'removetrack') pendingRemove = false;
+            if (type === 'change') pendingChange = false;
+
+            if (baselineShowing !== null && !isSettledNow()) {
+              baselineShowing = null;
+            }
+            noteLate();
+            syncExpectedOrder();
+
+            const eligible = isEligibleSettled();
+            const binding = hasBindingIntent();
+            const wanted = binding && modelChoice ? modelChoice.target : null;
+
+            if (awaitingLoadNow()) {
+              if (binding && expectedModes.some((t) => late.has(t) && t !== wanted)) {
+                expectedModes = wanted ? [wanted] : [];
+              }
+              h.fire(type);
+              baselineShowing = null;
+              rawDirty = false;
+              assertSynced();
+              return;
+            }
+
+            if (!eligible) {
+              h.fire(type);
+              baselineShowing = [...expectedModes];
+              rawDirty = false;
+              assertSynced();
+              return;
+            }
+
+            const unwanted = binding
+              ? expectedModes.filter((t) => late.has(t) && !shown.has(t) && t !== wanted)
+              : [];
+            const qualifying = expectedModes.filter((t) => !unwanted.includes(t));
+            for (const t of expectedModes) shown.add(t);
+
+            if (unwanted.length > 0 && qualifying.length === 0) {
+              expectedModes = wanted ? [wanted] : [];
+              baselineShowing = [...expectedModes];
+            } else {
+              expectedModes = qualifying;
+              if (isChange) {
+                const picked =
+                  qualifying.find((t) => !baselineShowing!.includes(t)) ??
+                  (qualifying.length < baselineShowing!.length ? qualifying[0] : undefined);
+                if (picked) {
+                  modelChoice = { owner: 'browser', target: picked };
+                } else if (qualifying.length === 0 && baselineShowing!.length > 0) {
+                  modelChoice = { owner: 'browser', target: null };
+                }
+                baselineShowing = [...expectedModes];
+              }
+            }
+
+            h.fire(type);
+            rawDirty = false;
+            assertSynced();
+          };
+
+          const applyModelResume = (): void => {
+            setPhase('settled');
+            reconcilingResume = true;
+            noteLate();
+            syncExpectedOrder();
+
+            if (modelChoice !== null) {
+              const wanted =
+                modelChoice.target !== null && listed().includes(modelChoice.target)
+                  ? modelChoice.target
+                  : null;
+              if (modelChoice.owner !== 'viewer' && modelChoice.target !== null) {
+                const other = expectedModes.find((t) => t !== wanted);
+                if (other) {
+                  modelChoice = { owner: 'browser', target: other };
+                } else if (isApplicableChoice(modelChoice)) {
+                  if (wanted) shown.add(wanted);
+                  expectedModes = wanted ? [wanted] : [];
+                }
+              } else if (isApplicableChoice(modelChoice)) {
+                if (wanted) shown.add(wanted);
+                expectedModes = wanted ? [wanted] : [];
+              }
+            }
+
+            baselineShowing = [...expectedModes];
+            h.resume();
+            rawDirty = false;
+            assertSynced();
+          };
+
+          // Establish an initial viewer choice and a marked resume so disabled late
+          // objects in CHOICES are genuinely late renditions from step 0 onward.
+          const initialPick: string | null = ['English', 'Spanish', null][next(3)] ?? null;
+          trace.push(`select(${initialPick})`);
+          applyModelSelect(initialPick);
+
+          h.release();
+          h.hold(null);
+          setPhase('released');
+          baselineShowing = null;
+          rawDirty = true;
+          h.refetch(true);
+          setPhase('refetched');
+          expectedModes = [];
+          trace.push('pauseResume');
+          applyModelResume();
+          ensureLateSeeded();
+
+          for (let step = 0; step < 22; step++) {
+            const action = next(9);
+
+            if (action === 0) {
+              // Player UI pick (`track:text`)
+              const pool =
+                getPhase() === 'settled'
+                  ? CHOICES.filter((c) => c === null || listed().some((t) => t.label === c))
+                  : (['English', 'Spanish', null] as const);
+              const pick = pool[next(pool.length)] ?? null;
+              trace.push(`select(${pick})`);
+              applyModelSelect(pick);
+            } else if (action === 1 && getPhase() === 'settled') {
+              // Settled native menu pick (`browser`: write modes + `change`)
+              const pool = CHOICES.filter((c) => c === null || listed().some((t) => t.label === c));
+              const pick = pool[next(pool.length)] ?? null;
+              const targetTrack = pick === null ? null : h.find(pick);
+              h.hold(pick);
+              expectedModes = targetTrack ? [targetTrack] : [];
+              rawDirty = true;
+              trace.push(`browser(${pick})`);
+              applyModelEvent('change');
+            } else if (action === 2 && getPhase() === 'settled') {
+              // Raw native mode write holding `change`: either a qualified/non-late pick
+              // (safe across independent list events) or an unqualified late pick followed
+              // by player Off (Variant 2 pre-disable sampling) or `change`.
+              const pool = CHOICES.filter((c) => c === null || listed().some((t) => t.label === c));
+              const pick = pool[next(pool.length)] ?? null;
+              const targetTrack = pick === null ? null : h.find(pick);
+              const unqualifiedLate =
+                targetTrack !== null && late.has(targetTrack) && !shown.has(targetTrack);
+              h.hold(pick);
+              expectedModes = targetTrack ? [targetTrack] : [];
+              pendingChange = true;
+              rawDirty = true;
+              trace.push(`hold(${pick})`);
+              if (unqualifiedLate) {
+                if (next(2)) {
+                  trace.push('select(null)');
+                  applyModelSelect(null);
+                } else {
+                  trace.push('fire(change)');
+                  applyModelEvent('change');
+                }
+              }
+            } else if (action === 3) {
+              // Flush `addtrack` independently (or seed missing disabled late object)
+              if (!pendingAdd) ensureLateSeeded();
+              if (pendingAdd || next(2)) {
+                trace.push('fire(addtrack)');
+                applyModelEvent('addtrack');
+              }
+            } else if (action === 4) {
+              // Remove a late rendition and flush `removetrack` now or later
+              if (h.renditions.length > 0 && !pendingRemove) {
+                const idx = next(h.renditions.length);
+                const [removed] = h.renditions.splice(idx, 1);
+                expectedModes = expectedModes.filter((t) => t !== removed);
+                pendingRemove = true;
+                rawDirty = true;
+                trace.push(`remove(${removed.label})`);
+                if (next(2)) {
+                  trace.push('fire(removetrack)');
+                  applyModelEvent('removetrack');
+                }
+              } else if (pendingRemove) {
+                trace.push('fire(removetrack)');
+                applyModelEvent('removetrack');
+              }
+            } else if (action === 5) {
+              // Flush `change` independently
+              if (pendingChange || rawDirty || next(2)) {
+                trace.push('fire(change)');
+                applyModelEvent('change');
+              }
+            } else if (action === 6) {
+              // Split pause/refetch/resume lifecycle by one stage, or reset-time late show
+              if (getPhase() === 'settled') {
+                h.release();
+                h.hold(null);
+                setPhase('released');
+                expectedModes = [];
+                pendingChange = false;
+                baselineShowing = null;
+                rawDirty = true;
+                trace.push('release');
+              } else if (getPhase() === 'released') {
+                h.refetch(true);
+                setPhase('refetched');
+                expectedModes = [];
+                rawDirty = true;
+                trace.push('refetch');
+                if (hasBindingIntent() && h.renditions.length > 0 && next(2)) {
+                  const lateTrack = h.renditions[next(h.renditions.length)]!;
+                  h.hold(lateTrack.label);
+                  expectedModes = [lateTrack];
+                  rawDirty = true;
+                  trace.push(`resetShow(${lateTrack.label})`);
+                  applyModelEvent('change');
+                }
+              } else {
+                trace.push('resume');
+                applyModelResume();
+                ensureLateSeeded();
+              }
+            } else if (action === 7 && getPhase() === 'settled' && hasBindingIntent()) {
+              // One-off unknown automatic late arrival (`mode = 'showing'`), including mixed showing
+              const autoLabel = `Auto ${step}`;
+              const at = next(2) ? 'start' : 'end';
+              const auto = h.insert(native(autoLabel, 'it', 'showing'), at);
+              expectedModes.push(auto);
+              syncExpectedOrder();
+              rawDirty = true;
+              trace.push(`discoverAuto(${autoLabel},${at})`);
+              applyModelEvent('addtrack');
+            } else if (action === 8) {
+              // Re-seed any removed disabled late object (fresh replacement identity)
+              ensureLateSeeded();
+            }
+          }
+
+          // Finish any split reset cycle and flush any pending raw mutation, then verify
+          // choice retention across a clean pause/resume cycle.
+          if (getPhase() === 'released') {
+            h.refetch(true);
+            setPhase('refetched');
+            expectedModes = [];
+            rawDirty = true;
+            trace.push('finish-refetch');
+          }
+          if (getPhase() === 'refetched') {
+            trace.push('finish-resume');
+            applyModelResume();
+          } else if (rawDirty) {
+            trace.push('finish-change');
+            applyModelEvent('change');
+          }
+
+          h.release();
+          h.hold(null);
+          setPhase('released');
+          baselineShowing = null;
+          rawDirty = true;
+          h.refetch(true);
+          setPhase('refetched');
+          expectedModes = [];
+          trace.push('final-pauseResume');
+          applyModelResume();
+
+          h.plugin.destroy();
+        }
+      },
+      30_000,
+    );
+  });
+});
+
 describe('caption style lifecycle', () => {
   it('keeps the caption style across a source change', () => {
     const mockApi = createMockApi();

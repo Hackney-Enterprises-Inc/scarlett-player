@@ -43,7 +43,7 @@ const player = await createPlayer({
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `sources` | `CaptionSource[]` | - | External WebVTT tracks, attached to the video on every `media:loaded` |
+| `sources` | `CaptionSource[]` | - | External WebVTT tracks, attached to the video on every `media:loaded` (a [native pause resume](#choice-across-a-native-pause-release) keeps the ones already there) |
 | `extractFromHLS` | `boolean` | `true` | Sync the subtitle renditions hls.js has parsed into player state. Ignored on native HLS, where the browser's tracks are observed instead |
 | `autoSelect` | `boolean` | `false` | Select the track matching `defaultLanguage` once per media. Stands down if a track is already showing, for example one picked from Safari's own subtitle menu |
 | `defaultLanguage` | `string` | `'en'` | BCP 47 language code used by `autoSelect` |
@@ -59,7 +59,7 @@ const player = await createPlayer({
 | `label` | `string` | required | Human readable name shown in the picker |
 | `src` | `string` | required | WebVTT URL. Cross-origin URLs need CORS |
 | `kind` | `'subtitles' \| 'captions'` | `'subtitles'` | Track kind |
-| `default` | `boolean` | - | Select this source once the media loads. Beats `defaultLanguage` and applies even with `autoSelect` off, so it is how you name one specific track. A track the browser is already showing still wins, and selection happens once per media. Mark at most one source |
+| `default` | `boolean` | - | Select this source once the media loads. Beats `defaultLanguage` and applies even with `autoSelect` off, so it is how you name one specific track. A track the browser is already showing still wins, and selection happens once per media. A [native pause resume](#choice-across-a-native-pause-release) shows it again only while it is still the choice. Mark at most one source |
 
 ## How tracks reach the player
 
@@ -76,6 +76,20 @@ player.getState().currentTextTrack;  // what is on screen
 ```
 
 HLS renditions are never mirrored onto `<track>` elements. hls.js already creates a `TextTrack` per rendition and feeds it cues, so they show up in `textTracks` through the same sync as everything else.
+
+### Choice across a native pause release
+
+With the HLS plugin's `nativePauseReleaseMs`, a long pause on a native live stream drops the source, and the next play loads it again. That load's `media:loaded` carries `reason: 'native-pause-resume'`, and the plugin keeps the viewer's caption choice instead of setting up afresh:
+
+- The configured `<track>` elements are kept. One that is missing from the video, or no longer points at its file, is replaced and still treated as a configured source rather than a newly found native rendition.
+- A track picked through `track:text`, and Off, are applied again. A configured source is found by the source itself, so it survives a rebuilt element and shifted indexes. A track the browser owns (a native HLS rendition) is applied only while the same `TextTrack` object is still there; if the browser replaced its renditions, its own choice among the new ones stands, and no default is applied.
+- A change made in the browser's own caption menu counts as the browser's choice. This includes turning captions off, which then holds like an Off picked in the player. The plugin can only read these from a loaded source: modes the browser clears while the source is reset are ignored, and an unexpected `TextTrackList` or `src` replacement without `emptied` is treated as a reset until the next `media:loaded`.
+- From a resume until the next fresh setup, while the viewer's own pick, or Off, is in force, a track first found during the reload or after it has its first show turned off again, whether it shows on arrival or later, unless it has already been shown for this media (picked through `track:text` or seen showing on a settled source) — in which case a settled menu pick of it is honoured on the first try, even if captions were turned off before queued track events arrived. Once an unshown late track's first settled show has been turned off, a later settled change to it is honoured too. Outside that window nothing is turned off: after an ordinary load, the first pick of a newly arrived track in the browser's menu stands, and so does a track already found during ordinary playback before the release.
+- A default is applied again only if it was still the choice and the browser is showing nothing else. If the default was a native rendition that is gone, the `default` and `defaultLanguage` rules run once more, and can pick a rendition that arrives late.
+
+Every other load starts afresh: an ordinary reload, a new source, a provider switch, a marked load for a source or `<video>` the plugin was not attached to, and anything after `media:load-request`.
+
+The browser does not say whether the viewer or the browser itself changed a track. So after a resume, a viewer's menu pick that is an unshown newly found track's first show is turned off like an automatic one, and picking it again works; one already shown for this media works on the first settled pick. In the other direction, an automatic show that the rules above do not cover is read as the browser's choice. Check the order of events on the Safari and iOS versions you support, in particular a caption menu used while the stream reloads.
 
 ## Caption style
 
@@ -141,9 +155,13 @@ The viewer's choices are saved under the `localStorage` key `scarlett-caption-st
 
 Set `persistStyle: false` to neither read nor write it. A viewer's change then lasts for that player only.
 
-When `localStorage` is blocked (a sandboxed iframe, Safari private mode) the choice is kept in memory for the page instead, and nothing throws. The in-memory copy wins while storage is unreadable, or still holds what it held when the write failed, so a write or a reset that storage refused cannot leave a stale preference behind for the next player. When storage could not be read at that moment either, there is nothing to compare against: the first readable answer becomes the baseline and the copy stays until storage is seen to change after that. It does not mask storage for good: once storage is seen to hold something different (another tab saved a choice, or storage came back changed), the stored value wins and the in-memory copy is dropped.
+A save writes only what that call changed. The plugin reads the saved style as it is at that moment, sets or clears just those fields, and writes the result, so two players that change different fields keep both. When they change the same field, the later change wins. A save that leaves no fields removes the key. `resetCaptionStyle()` removes the key without reading it. A call with nothing valid in it does not touch storage. `localStorage` has no transactions: if two tabs both read before either writes, one tab's change can be lost.
 
-A change applies to the player it was made on, and to players created afterwards. Other players already on the page, and other open tabs, pick it up on their next load.
+When `localStorage` is blocked (a sandboxed iframe, Safari private mode) the choice is kept in memory for the page instead, and nothing throws. While storage cannot be read, changes stay in memory only, even if writing would work. Players created in the meantime get what the page last read or held, with those changes on top. Once reads work again, the changes are laid over what storage then holds, and the next save writes them.
+
+An in-memory copy of a write or a reset that storage refused wins while storage is unreadable, or still holds what it held at that moment, so it cannot leave a stale preference behind for the next player. When storage could not be read at that moment either, there is nothing to compare against: the first readable answer becomes the baseline and the copy stays until storage is seen to change after that. It does not mask storage for good: once storage is seen to hold something different (another tab saved a choice, or storage came back changed), the stored value wins and the in-memory copy is dropped. Changes made while storage was unreadable still go on top of it.
+
+A change applies to the player it was made on, and to players created afterwards. Other players already on the page keep the style they are showing, and they and other open tabs pick the change up on their next load.
 
 ### Known limits
 
@@ -157,7 +175,7 @@ A change applies to the player it was made on, and to players created afterwards
 
 - `init`: the container gets a `data-sp-caption-scope` attribute, the saved viewer style is read, and the scoped stylesheet is added if there is a style to apply.
 - `media:load-request`: the plugin removes the `<track>` elements it added, stops observing the old track list and clears both state keys. Tracks the browser created itself are left alone.
-- `media:loaded`: external sources are re-attached, the new `TextTrackList` is observed for `addtrack`, `removetrack` and `change`, state is synced, and the hls.js subscription is set up. If the hls.js instance is not ready yet it retries once after 500 ms.
+- `media:loaded`: external sources are re-attached, the new `TextTrackList` is observed for `addtrack`, `removetrack` and `change`, state is synced, and the hls.js subscription is set up. If the hls.js instance is not ready yet it retries once after 500 ms. When the load is marked `native-pause-resume`, the sources and the caption choice are [kept](#choice-across-a-native-pause-release). The video's `emptied` and `loadedmetadata` events are watched too, to tell a reset from a change of captions.
 - Caption style is not touched by a source change: the rule matches any `<video>` in the container, so a replaced element is styled without further work. It also holds in fullscreen, because the player puts its container fullscreen.
 - `destroy`: the stylesheet and the scope attribute are removed.
 

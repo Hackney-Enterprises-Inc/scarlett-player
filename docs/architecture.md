@@ -742,6 +742,17 @@ Recovery lives in the provider, not in core. In `@scarlett-player/hls`:
   provider reload that rejoins the live edge. `attemptReconnect()` on a paused,
   deferred or released native source loads nothing and ends the cycle with
   `error:recovered`.
+- Only the pause timer marks a release. The one completed load that brings that
+  source back, whether it is the resume itself or a later reconnect (also after
+  a paused re-arm), emits `media:loaded` with `reason: 'native-pause-resume'`;
+  `cleanup()` and a failure nothing will retry drop the mark. All other
+  `media:loaded` emits, from any provider, have no `reason`.
+- State writes and emits run listeners synchronously, so the native load,
+  recovery and reconnect paths check after each one that they still own the
+  pipeline. A superseded load rejects, a superseded `play()` through the hook
+  rejects with `AbortError` without playing, and an older reconnect attempt
+  cannot mark a newer one finished. A retired play hook only forwards to the
+  `play` it wrapped.
 
 For a scheduled reconnect cycle, the ordering a UI can rely on is one or more
 `error:reconnecting`, then

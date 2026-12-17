@@ -229,7 +229,7 @@ component to rebuild the player with new options.
 | `ratechange` | `{ rate: number }` | Playback rate changed |
 | `ended` | - | Playback ended |
 | `error` | `PlayerError` (from the player) or `Error` (init failed) | Error occurred |
-| `loaded` | `{ src: string, type: string }` | Media loaded |
+| `loaded` | `{ src: string, type: string, reason?: 'native-pause-resume' }` | Media loaded. `reason` is absent on an ordinary load; `'native-pause-resume'` marks the load that resumes a native live source the HLS plugin released after a long pause (`nativePauseReleaseMs`) |
 | `loadedmetadata` | `{ duration: number }` | Metadata loaded |
 | `qualitychange` | `{ quality: string, auto: boolean }` | Quality level changed |
 | `qualitylevels` | `{ levels: Array<{ id: string, label: string }> }` | Quality levels available |

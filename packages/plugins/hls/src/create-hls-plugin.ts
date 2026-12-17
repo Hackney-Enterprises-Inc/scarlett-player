@@ -465,6 +465,17 @@ export function createHLSPluginWith(
   // Native load phase and play-intent hook (deferred load, pause release)
   let nativePhase: NativeLoadPhase = 'none';
   let removePlayHook: (() => void) | null = null;
+  // Which arming of the play hook is the latest, so work started by an older
+  // one can tell the source was re-armed under it within the same session
+  let playArmId = 0;
+  // A timed pause release of the current source whose reload has not completed
+  // yet. That load's `media:loaded` carries the marker. It outlives the retry
+  // and reconnect teardowns; cleanup() and a terminal failure end it
+  let pauseResumePending = false;
+  // The latest core play command: only it may take back the gate's play flag
+  let playCommandId = 0;
+  // The latest auto-reconnect attempt: only it may mark reconnecting as over
+  let reconnectAttemptId = 0;
   let pauseReleaseTimer: ReturnType<typeof setTimeout> | null = null;
   // Whether this outage's first failed provider reload has been reported on
   // `media:error`. Later failures of the same outage are logged only. Reset
@@ -780,6 +791,7 @@ export function createHLSPluginWith(
     errorWindowStart = 0;
     reloadErrorReported = false;
     nativePhase = 'none';
+    pauseResumePending = false;
     stallCountable = false;
 
     // Live bookkeeping belongs to the playlist being abandoned. Left behind,
@@ -856,38 +868,40 @@ export function createHLSPluginWith(
   };
 
   /**
-   * Start waiting for a user load carried by its own pipeline load.
+   * Open a user-load ticket before its initial pipeline is attached, so a
+   * synchronous provider switch inside the attach can take it over.
    *
    * @param session - The session the user load started
-   * @param load - The user load's own pipeline load
-   * @returns Resolves with the session that finished the load (the user's own,
-   *          or the switch that took it over), or null when it was superseded
-   *          quietly
-   * @throws Error from the carrying load when it failed on the current
-   *         session, or from the user's own load when a new load or a destroy
-   *         cancelled it before any switch took it over
+   * @returns The ticket and the promise resolving with the session that
+   *          finished the load (the user's own, or the switch that took it
+   *          over), or null when it was superseded quietly
    */
-  const awaitUserLoad = (session: number, load: Promise<void>): Promise<number | null> => {
+  const beginUserLoad = (
+    session: number
+  ): { ticket: UserLoadTicket; promise: Promise<number | null> } => {
+    let settleResolve: (owner: number | null) => void = () => {};
+    let settleReject: (error: unknown) => void = () => {};
     const promise = new Promise<number | null>((resolve, reject) => {
-      const ticket: UserLoadTicket = {
-        session,
-        takenOver: false,
-        done: false,
-        resolve: (owner) => {
-          ticket.done = true;
-          if (pendingUserLoad === ticket) pendingUserLoad = null;
-          resolve(owner);
-        },
-        reject: (error) => {
-          ticket.done = true;
-          if (pendingUserLoad === ticket) pendingUserLoad = null;
-          reject(error);
-        },
-      };
-      pendingUserLoad = ticket;
-      trackUserLoad(ticket, session, load);
+      settleResolve = resolve;
+      settleReject = reject;
     });
-    return promise;
+    const ticket: UserLoadTicket = {
+      session,
+      takenOver: false,
+      done: false,
+      resolve: (owner) => {
+        ticket.done = true;
+        if (pendingUserLoad === ticket) pendingUserLoad = null;
+        settleResolve(owner);
+      },
+      reject: (error) => {
+        ticket.done = true;
+        if (pendingUserLoad === ticket) pendingUserLoad = null;
+        settleReject(error);
+      },
+    };
+    pendingUserLoad = ticket;
+    return { ticket, promise };
   };
 
   /**
@@ -1202,6 +1216,9 @@ export function createHLSPluginWith(
     const detail = buildErrorDetail(error, retriesExhausted);
     if (canAutoReconnect(error) && !reconnectExhausted) {
       detail.reconnecting = true;
+    } else {
+      // Nothing will bring the released source back
+      pauseResumePending = false;
     }
 
     api?.emit('error', {
@@ -1445,6 +1462,7 @@ export function createHLSPluginWith(
       teardownPipeline(new Error('HLS load cancelled: native error recovery'));
 
       api?.setState('playbackState', 'loading');
+      if (session !== loadSession) return;
 
       await loadNative(saved_src, false, {
         phase: 'recovery',
@@ -1462,8 +1480,11 @@ export function createHLSPluginWith(
         video.currentTime = resumePosition;
       }
 
+      // Each write runs listeners that may start something else
       api?.setState('playbackState', 'ready');
+      if (session !== loadSession) return;
       api?.setState('buffering', false);
+      if (session !== loadSession) return;
 
       try {
         await video?.play();
@@ -1524,7 +1545,11 @@ export function createHLSPluginWith(
     initial = false,
     reload?: Pick<NativeReloadContext, 'phase' | 'attempt'>
   ): Promise<void> => {
-    return fetchNative(src, initial, attachNative(src, reload));
+    const session = loadSession;
+    const attachment = attachNative(src, reload);
+    // A listener the attach notified started something else: no fetch
+    if (session !== loadSession) throw new Error('HLS load cancelled');
+    return fetchNative(src, initial, attachment);
   };
 
   /**
@@ -1540,6 +1565,7 @@ export function createHLSPluginWith(
     src: string,
     reload?: Pick<NativeReloadContext, 'phase' | 'attempt'>
   ): NativeAttachment => {
+    const session = loadSession;
     const videoEl = getOrCreateVideo();
     isNative = true;
 
@@ -1566,8 +1592,10 @@ export function createHLSPluginWith(
     // track lists (where the browser ships them) are the only pre-decode
     // evidence there is. Same source as a previous pipeline keeps its
     // evidence; a new one is reset to `unknown` before its metadata lands.
+    // beginSource() publishes `mediaType`: a listener there may have replaced
+    // this load, and the classifier then belongs to the replacement
     mediaTypeClassifier?.beginSource(src);
-    mediaTypeClassifier?.attach(videoEl);
+    if (session === loadSession) mediaTypeClassifier?.attach(videoEl);
 
     return attachment;
   };
@@ -1688,8 +1716,28 @@ export function createHLSPluginWith(
           previous_cleanup?.();
         };
 
+        // The abort hook is already released, so a listener that replaces
+        // this load cannot reject it: each notification is followed by a
+        // check, and a superseded load rejects here
+        const superseded = (): boolean => {
+          if (session === loadSession && videoEl === video) return false;
+          reject(new Error('HLS load cancelled'));
+          return true;
+        };
+
         api?.setState('source', { src, type: 'application/x-mpegURL' });
-        api?.emit('media:loaded', { src, type: 'application/x-mpegURL' });
+        if (superseded()) return;
+
+        // Consumed before the emit: one release marks one load, whatever a
+        // listener starts from it
+        const resumed = pauseResumePending;
+        pauseResumePending = false;
+        api?.emit('media:loaded', {
+          src,
+          type: 'application/x-mpegURL',
+          ...(resumed ? { reason: 'native-pause-resume' as const } : {}),
+        });
+        if (superseded()) return;
 
         if (retried && playAfterRetry) {
           // Intent survives the retry (see `playAfterRetry`) unless the viewer
@@ -1836,6 +1884,9 @@ export function createHLSPluginWith(
     }
 
     mediaTypeClassifier?.beginSource(src);
+    if (session !== loadSession || !api) {
+      throw new Error('HLS load cancelled');
+    }
     mediaTypeClassifier?.attach(videoEl);
 
     return new Promise((resolve, reject) => {
@@ -2466,6 +2517,7 @@ export function createHLSPluginWith(
   const emitReconnectExhausted = (elapsedMs: number, windowMs: number, stalled = false) => {
     if (reconnectExhausted) return;
     reconnectExhausted = true;
+    pauseResumePending = false;
 
     const attempts = reconnectAttempts;
     const trigger = reconnectTriggerError;
@@ -2640,6 +2692,8 @@ export function createHLSPluginWith(
     // New pipeline session: continuations from the dead one must bail, and
     // this attempt itself must bail if a user load or destroy supersedes it
     const session = ++loadSession;
+    const attempt_id = ++reconnectAttemptId;
+    const superseded = (): boolean => session !== loadSession;
 
     reconnectAttempts++;
     const saved_src = currentSrc;
@@ -2665,6 +2719,7 @@ export function createHLSPluginWith(
 
       currentSrc = saved_src;
       api.setState('playbackState', 'loading');
+      if (superseded()) return;
 
       if (was_native && loader.supportsNativeHLS()) {
         // A paused viewer on a deferred or released native source is not
@@ -2679,13 +2734,17 @@ export function createHLSPluginWith(
           api.getState('paused') &&
           (was_idle || (mergedConfig.autoStartLoad === false && was_live))
         ) {
-          releaseNativeSource(saved_src);
+          if (!releaseNativeSource(saved_src, () => !superseded())) return;
           api.setState('playbackState', 'ready');
-          api.setState('buffering', false);
+          if (superseded()) return;
+          // A play from that write has started the fetch and owns `buffering`
+          if (nativePhase !== 'loading') api.setState('buffering', false);
+          if (superseded()) return;
           api.emit('error:recovered', {
             attempt: reconnectAttempts,
             elapsedMs: Date.now() - reconnectWindowStart,
           });
+          if (superseded()) return;
           api.logger.info('Auto-reconnect: viewer is paused; the next play loads the source');
           cancelReconnect();
           return;
@@ -2715,13 +2774,16 @@ export function createHLSPluginWith(
       applyAudioState();
 
       api.setState('playbackState', 'ready');
+      if (superseded()) return;
       api.setState('buffering', false);
+      if (superseded()) return;
       // Emitted before cancelReconnect(), which resets the bookkeeping the
       // payload reports
       api.emit('error:recovered', {
         attempt: reconnectAttempts,
         elapsedMs: Date.now() - reconnectWindowStart,
       });
+      if (superseded()) return;
       api.logger.info('Auto-reconnect succeeded');
       cancelReconnect(true);
 
@@ -2755,7 +2817,8 @@ export function createHLSPluginWith(
       api?.logger.warn(`Auto-reconnect attempt ${reconnectAttempts} failed`);
       scheduleReconnectAttempt();
     } finally {
-      isReconnecting = false;
+      // An older attempt unwinding must leave a newer one marked as running
+      if (attempt_id === reconnectAttemptId) isReconnecting = false;
     }
   };
 
@@ -2781,18 +2844,32 @@ export function createHLSPluginWith(
    *
    * The wrapper removes itself on the first call, from `teardownPipeline()`
    * (so `cleanup()` and `destroy()` restore the element), and a host-supplied
-   * element comes back with no own `play` property it did not have. A call
-   * from a superseded session only unhooks.
+   * element comes back with no own `play` property it did not have.
    *
-   * @param start - Begins the fetch; runs at most once, inside the play call
+   * A host wrapper or a captured reference can still call a retired wrapper. It
+   * owns nothing once it has run, been removed, or been outlived by its load
+   * session or element, even when the host's wrapper keeps it installed: it
+   * then only forwards to the `play` it captured, with the caller's receiver
+   * and arguments, and returns that result unchanged.
+   *
+   * When `start` is superseded from inside the call (a listener it notified
+   * loaded, switched or destroyed), the captured `play` is not called and the
+   * returned promise rejects with `AbortError`, as an interrupted native play
+   * does. Whatever replaced the source keeps its own hook and state.
+   *
+   * @param start - Begins the fetch; runs at most once, inside the play call.
+   *        `owned` answers whether this play's work is still the current one
    */
-  const armPlayIntent = (start: () => void): void => {
+  const armPlayIntent = (start: (owned: () => boolean) => void): void => {
     removePlayHook?.();
     const el = video;
     if (!el) return;
     const session = loadSession;
+    const arm = ++playArmId;
     const hadOwnPlay = Object.prototype.hasOwnProperty.call(el, 'play');
     const prior = el.play;
+    const owned = (): boolean =>
+      api !== null && session === loadSession && el === video && arm === playArmId;
 
     const remove = (): void => {
       if (removePlayHook === remove) removePlayHook = null;
@@ -2802,8 +2879,16 @@ export function createHLSPluginWith(
       else delete (el as { play?: unknown }).play;
     };
     const wrapper = function (this: unknown, ...args: []): Promise<void> {
+      if (removePlayHook !== remove || !owned()) {
+        return prior.apply(this as HTMLVideoElement, args);
+      }
       remove();
-      if (session === loadSession && api) start();
+      start(owned);
+      if (!owned()) {
+        return Promise.reject(
+          new DOMException('HLS play cancelled: the source was replaced', 'AbortError')
+        );
+      }
       return prior.apply(el, args);
     };
 
@@ -2825,12 +2910,20 @@ export function createHLSPluginWith(
    *
    * @param src - Source URL
    * @param resume - Whether this resumes a released source
+   * @param owned - Whether the caller's work is still current. Asked again
+   *        after every call that runs listeners synchronously
    * @param attached - The attachment made at deferral, when there is one
    */
-  const beginNativeFetch = (src: string, resume: boolean, attached?: NativeAttachment): void => {
-    if (!api || src !== currentSrc) return;
+  const beginNativeFetch = (
+    src: string,
+    resume: boolean,
+    owned: () => boolean,
+    attached?: NativeAttachment
+  ): void => {
+    if (!api || !owned() || src !== currentSrc) return;
     const session = loadSession;
     const attachment = attached ?? attachNative(src, resume ? { phase: 'resume', attempt: 1 } : undefined);
+    if (!owned()) return;
 
     if (!resume) {
       fetchNative(src, true, attachment, true).catch(() => {
@@ -2840,14 +2933,18 @@ export function createHLSPluginWith(
     }
 
     api.setState('playbackState', 'loading');
+    if (!owned()) return;
     api.setState('buffering', true);
+    if (!owned()) return;
     fetchNative(src, false, attachment).then(
       () => {
-        if (session !== loadSession || !api) return;
+        if (!api || !owned()) return;
         applyAudioState();
         rejoinNativeLiveEdge();
         api.setState('playbackState', 'ready');
+        if (!api || !owned()) return;
         api.setState('buffering', false);
+        if (!api || !owned()) return;
         // The fetch tore down the pause-release timer: a viewer who paused
         // while it loaded still gets the release
         if (api.getState('paused')) onPausedChanged(true);
@@ -2890,20 +2987,31 @@ export function createHLSPluginWith(
    * `playing`.
    *
    * @param src - Source URL the next play fetches again
+   * @param callerOwns - Whether the caller's work is still current. Asked,
+   *        with the element and play arm captured here, after every call that
+   *        can run other code synchronously
+   * @returns False when the release was superseded; it then wrote nothing
+   *          more, so the replacement keeps its timers, phase and play hook
    */
-  const releaseNativeSource = (src: string): void => {
+  const releaseNativeSource = (src: string, callerOwns: () => boolean): boolean => {
     const el = video;
-    if (!el || !api) return;
+    if (!el || !api) return false;
+    const arm = playArmId;
+    const owned = (): boolean => api !== null && el === video && arm === playArmId && callerOwns();
     teardownPipeline(new Error('HLS load cancelled: native source released'));
+    if (!owned()) return false;
     el.removeAttribute('src');
     el.load();
+    // A load, switch or destroy can run inside load()
+    if (!owned()) return false;
     clearStallCeiling();
     stallCountable = false;
 
     // A source that never loaded is fetched like a first load, not a resume
     const resume = hasPlayedContent;
     nativePhase = resume ? 'released' : 'deferred';
-    armPlayIntent(() => beginNativeFetch(src, resume));
+    armPlayIntent((owns) => beginNativeFetch(src, resume, owns));
+    return true;
   };
 
   /**
@@ -2916,9 +3024,11 @@ export function createHLSPluginWith(
    * previous source still attached to a reused element.
    *
    * @param src - Source URL
-   * @returns A resolved promise
+   * @returns A resolved promise, or a rejected one when a listener the attach
+   *          notified replaced this load, which then arms nothing
    */
   const deferNativeLoad = (src: string): Promise<void> => {
+    const session = loadSession;
     const el = getOrCreateVideo();
     el.preload = 'none';
     // A previous source may still be attached (loaded, then replaced by this
@@ -2927,10 +3037,16 @@ export function createHLSPluginWith(
     if (el.getAttribute('src') !== null) {
       el.removeAttribute('src');
       el.load();
+      if (session !== loadSession || !api) {
+        return Promise.reject(new Error('HLS load cancelled'));
+      }
     }
     const attachment = attachNative(src);
+    if (session !== loadSession || !api) {
+      return Promise.reject(new Error('HLS load cancelled'));
+    }
     nativePhase = 'deferred';
-    armPlayIntent(() => beginNativeFetch(src, false, attachment));
+    armPlayIntent((owned) => beginNativeFetch(src, false, owned, attachment));
     return Promise.resolve();
   };
 
@@ -2954,7 +3070,10 @@ export function createHLSPluginWith(
       if (session !== loadSession || !isNative || nativePhase !== 'loaded') return;
       if (!api?.getState('paused') || !api.getState('live') || !currentSrc) return;
       api.logger.info('Native live source paused; releasing it', { afterMs: releaseMs });
-      releaseNativeSource(currentSrc);
+      // Recorded here, not in releaseNativeSource(): a reconnect releases too,
+      // and only this timed release marks the load that resumes it
+      pauseResumePending = true;
+      releaseNativeSource(currentSrc, () => session === loadSession);
     }, releaseMs);
   };
 
@@ -3006,13 +3125,26 @@ export function createHLSPluginWith(
       // (The play guard also prevents recursing when the command was itself
       // triggered by an element event.)
       const unsubPlay = api.on('playback:play', async () => {
-        if (!video) return;
-        if (!video.paused) return;
+        const el = video;
+        if (!el) return;
+        if (!el.paused) return;
+        const session = loadSession;
+        // Replaced before the flag is armed, so an older command's failure
+        // cannot take back a newer one's
+        const command = ++playCommandId;
         try {
+          // Armed before the call: `playing` can arrive inside it
           playbackGate.corePlayRequested = true;
-          await video.play();
+          await el.play();
         } catch (e) {
-          playbackGate.corePlayRequested = false;
+          // By command, not by load session: a provider switch keeps the gate,
+          // and a flag left standing would swallow the viewer's next start
+          if (command === playCommandId && playbackGate.corePlayRequested) {
+            playbackGate.corePlayRequested = false;
+          }
+          // The failure of a play aimed at a replaced pipeline or element,
+          // including a cancelled stale start, is nothing to report
+          if (session !== loadSession || el !== video) return;
           const name = (e as { name?: unknown } | null)?.name;
           if (name === 'NotAllowedError') {
             // The autoplay policy, not a fault: the element stays paused and
@@ -3299,20 +3431,16 @@ export function createHLSPluginWith(
 
       // Update state
       api.setState('playbackState', 'loading');
+      if (session !== loadSession || !api) throw new Error('HLS load cancelled');
       api.setState('buffering', true);
+      if (session !== loadSession || !api) throw new Error('HLS load cancelled');
 
       // Force native HLS when AirPlay is active (required for wireless playback)
-      let load: Promise<void>;
-      if (api.getState('airplayActive') && loader.supportsNativeHLS()) {
-        api.logger.info('Using native HLS (AirPlay active)');
-        load = mergedConfig.autoStartLoad === false ? deferNativeLoad(src) : loadNative(src, true);
-      } else if (loader.isHlsJsSupported()) {
-        api.logger.info(`Using ${variant.engineLabel} for HLS playback`);
-        load = loadWithHlsJs(src);
-      } else if (loader.supportsNativeHLS()) {
-        api.logger.info('Using native HLS playback (hls.js not supported)');
-        load = mergedConfig.autoStartLoad === false ? deferNativeLoad(src) : loadNative(src, true);
-      } else {
+      const useAirPlayNative = Boolean(api.getState('airplayActive')) && loader.supportsNativeHLS();
+      const useHlsJs = !useAirPlayNative && loader.isHlsJsSupported();
+      const useNativeFallback = !useAirPlayNative && !useHlsJs && loader.supportsNativeHLS();
+
+      if (!useAirPlayNative && !useHlsJs && !useNativeFallback) {
         const probes = loader.describeSupport();
         const message = `HLS playback not supported in this browser (${summarizeSupport(probes)})`;
 
@@ -3332,17 +3460,37 @@ export function createHLSPluginWith(
         throw new Error(message);
       }
 
+      // Open the user-load ticket before attaching any pipeline, so a
+      // synchronous provider switch inside the attach takes it over rather than
+      // running with no pending user load.
+      const { ticket, promise } = beginUserLoad(session);
+
+      let load: Promise<void>;
+      if (useAirPlayNative) {
+        api.logger.info('Using native HLS (AirPlay active)');
+        load = mergedConfig.autoStartLoad === false ? deferNativeLoad(src) : loadNative(src, true);
+      } else if (useHlsJs) {
+        api.logger.info(`Using ${variant.engineLabel} for HLS playback`);
+        load = loadWithHlsJs(src);
+      } else {
+        api.logger.info('Using native HLS playback (hls.js not supported)');
+        load = mergedConfig.autoStartLoad === false ? deferNativeLoad(src) : loadNative(src, true);
+      }
+
+      trackUserLoad(ticket, session, load);
+
       // A provider switch during the load takes it over rather than failing
       // it. Ownership is checked again right here, after the await: a new
       // load or a destroy between the load settling and this continuation
       // must not get this load's audio state and `ready`.
-      const owner = await awaitUserLoad(session, load);
+      const owner = await promise;
       if (owner === null || owner !== loadSession || !api) return;
 
       // Before autoplay, for muted autoplay to work
       applyAudioState();
 
       api.setState('playbackState', 'ready');
+      if (owner !== loadSession || !api) return;
       api.setState('buffering', false);
     },
 
@@ -3493,7 +3641,9 @@ export function createHLSPluginWith(
             takes_over,
             takes_over ? undefined : { phase: 'switch', attempt: 1 }
           );
-      takeOverUserLoad(session, load);
+      // Not when a listener the attach notified has already superseded this
+      // switch: a pending user load would then be the replacement's
+      if (session === loadSession) takeOverUserLoad(session, load);
       await load;
 
       // Superseded mid-switch by a newer load or destroy
@@ -3566,7 +3716,7 @@ export function createHLSPluginWith(
 
       // Load with hls.js
       const load = loadWithHlsJs(savedSrc);
-      takeOverUserLoad(session, load);
+      if (session === loadSession) takeOverUserLoad(session, load);
       await load;
 
       // Superseded mid-switch by a newer load or destroy

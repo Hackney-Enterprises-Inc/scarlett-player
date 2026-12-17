@@ -299,10 +299,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       createGesturesPlugin(),
       // Two demo subtitle tracks, served from blob: URLs built out of the
       // strings above. The plugin appends a <track> per source on media:loaded
-      // and mirrors the video's TextTrackList into `textTracks` state, which is
-      // what lights up the captions button and the settings menu's Captions
-      // row. `autoSelect` is left off so captions start hidden, the way a
-      // viewer expects.
+      // (a load marked `native-pause-resume` keeps the ones already there, and
+      // the viewer's choice) and mirrors the video's TextTrackList into
+      // `textTracks` state, which is what lights up the captions button and the
+      // settings menu's Captions row. `autoSelect` is left off so captions
+      // start hidden, the way a viewer expects.
       createCaptionsPlugin({
         sources: [
           { language: 'en', label: 'English', src: vttObjectUrl(CAPTIONS_VTT_EN) },

@@ -419,6 +419,25 @@ is never released. While released the element shows its `poster`, or black,
 instead of the last frame. A release is not a stall: the stall clock and ceiling
 are cleared.
 
+The load that brings a released source back emits `media:loaded` with
+`reason: 'native-pause-resume'` beside `src` and `type`, so a plugin can tell
+the same media resuming from a new load and keep what the viewer chose (the
+captions plugin keeps their caption choice). Its timing and the other fields
+are those of any load. One release marks one completed load. If the resume
+fails, the mark stays for the retry or reconnect that gets the source back,
+including one the next play makes after a reconnect landed while paused. A new
+load, a provider switch, `destroy()` and a failure nothing will retry drop it.
+Every other `media:loaded` has no `reason`, including the one after a reconnect
+that released a source without the pause timer.
+
+The next `play()` is caught by a temporary wrapper on the element's `play`
+(the same one a deferred load uses). A wrapper of yours placed over it, or a
+reference you kept, stays safe to call: once the plugin's wrapper has run or
+been replaced it only forwards, with your receiver and arguments, to the `play`
+it wrapped. If a listener loads, switches or destroys from inside that first
+`play()`, the old call rejects with `AbortError` without playing, as an
+interrupted native play does.
+
 The timer starts on a viewer pause of a source that has been played (and after a
 reconnect, a resumed fetch or a provider switch); a native live source loaded
 but never played never changes `paused` and so is not released. That case is
