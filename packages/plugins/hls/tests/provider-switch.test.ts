@@ -143,6 +143,74 @@ describe('HLS provider switches', () => {
     await deferringPlugin.destroy();
   });
 
+  // A host wrapper above the play hook keeps the retired hook reachable after a
+  // switch: it must only forward
+  it.each(['to hls.js', 'to hls.js and back to a newly hooked native source'])(
+    'only forwards a play chain retained across a real switch %s',
+    async (route) => {
+      const video = document.createElement('video');
+      const calls: Array<{ receiver: unknown; args: unknown[] }> = [];
+      const result = Promise.resolve();
+      const prior = function (this: unknown, ...args: unknown[]): Promise<void> {
+        calls.push({ receiver: this, args });
+        return result;
+      };
+      video.play = prior;
+      (api.container as HTMLElement).appendChild(video);
+
+      const deferringPlugin = createHLSPlugin({ autoStartLoad: false });
+      await deferringPlugin.init(api);
+      const load = deferringPlugin.loadSource(SRC);
+      await flush();
+      fireManifest(created[created.length - 1]);
+      await load;
+      await deferringPlugin.switchToNative();
+
+      const hook = video.play as unknown as (...args: unknown[]) => Promise<void>;
+      expect(hook).not.toBe(prior);
+      const forwarding = function (this: unknown, ...args: unknown[]): Promise<void> {
+        return hook.apply(this, args);
+      };
+      video.play = forwarding;
+
+      const backToHlsJs = deferringPlugin.switchToHlsJs();
+      await flush();
+      fireManifest(created[created.length - 1]);
+      await backToHlsJs;
+      if (route !== 'to hls.js') await deferringPlugin.switchToNative();
+
+      const installed = video.play;
+      expect(installed === forwarding).toBe(route === 'to hls.js');
+      const loadStub = HTMLVideoElement.prototype.load as ReturnType<typeof vi.fn>;
+      const loadsBefore = loadStub.mock.calls.length;
+      const srcBefore = video.getAttribute('src');
+      const instancesBefore = created.length;
+      (api.setState as ReturnType<typeof vi.fn>).mockClear();
+      (api.emit as ReturnType<typeof vi.fn>).mockClear();
+      calls.length = 0;
+
+      const receiver = { tag: 'distinct receiver' };
+      const argument = { tag: 'argument' };
+      const returned = (forwarding as (...args: unknown[]) => unknown).apply(receiver, [argument, 2]);
+      await flush();
+
+      expect(calls).toHaveLength(1);
+      expect(calls[0].receiver).toBe(receiver);
+      expect(calls[0].args).toHaveLength(2);
+      expect(calls[0].args[0]).toBe(argument);
+      expect(calls[0].args[1]).toBe(2);
+      expect(returned).toBe(result);
+      expect(loadStub.mock.calls.length).toBe(loadsBefore);
+      expect(video.getAttribute('src')).toBe(srcBefore);
+      expect(created).toHaveLength(instancesBefore);
+      expect(api.setState).not.toHaveBeenCalled();
+      expect(api.emit).not.toHaveBeenCalled();
+      expect(video.play).toBe(installed);
+
+      await deferringPlugin.destroy();
+    }
+  );
+
   it('drops a scheduled reconnect when a provider switch replaces the pipeline', async () => {
     vi.useFakeTimers();
     // maxNetworkRetries: 0 makes the first fatal network error terminal, so it
@@ -181,6 +249,200 @@ describe('HLS provider switches', () => {
     expect(api.emit).not.toHaveBeenCalledWith('error:recovered', expect.anything());
 
     await reconnectPlugin.destroy();
+  });
+
+  /**
+   * A play command whose promise rejects after a same-source switch. The gate
+   * that dedupes the element's `playing` survives the switch, so the cleanup
+   * has to follow the command, not the load session.
+   */
+  describe('a core play rejected across a provider switch', () => {
+    type Direction = 'to native' | 'to hls.js';
+
+    /** The plugin's own `playback:play` subscriber: what core's play() reaches. */
+    const corePlay = (): (() => Promise<void>) => {
+      const call = (api.on as ReturnType<typeof vi.fn>).mock.calls.find(
+        ([event]) => event === 'playback:play'
+      );
+      return call![1] as () => Promise<void>;
+    };
+
+    /** Emits the plugin made itself; core's commands never go through `api.emit`. */
+    const emitted = (name: string) =>
+      (api.emit as ReturnType<typeof vi.fn>).mock.calls.filter(([event]) => event === name);
+
+    /** Queue a `play()` result the test settles by hand. */
+    const deferredPlay = () => {
+      let reject!: (error: Error) => void;
+      const promise = new Promise<void>((_resolve, fail) => {
+        reject = fail;
+      });
+      (HTMLVideoElement.prototype.play as ReturnType<typeof vi.fn>).mockImplementationOnce(
+        () => promise
+      );
+      return { reject: () => reject(new DOMException('blocked', 'NotAllowedError')) };
+    };
+
+    const switchPipeline = async (direction: Direction): Promise<void> => {
+      if (direction === 'to native') {
+        const done = plugin.switchToNative();
+        await flush();
+        getVideo().dispatchEvent(new Event('loadedmetadata'));
+        await done;
+      } else {
+        const done = plugin.switchToHlsJs();
+        await flush();
+        fireManifest(created[created.length - 1]);
+        await done;
+      }
+    };
+
+    /** Load SRC on the pipeline the switch starts from. */
+    const startOn = async (direction: Direction): Promise<void> => {
+      await plugin.init(api);
+      await loadWithHlsJs();
+      if (direction === 'to hls.js') await switchPipeline('to native');
+      (api.emit as ReturnType<typeof vi.fn>).mockClear();
+    };
+
+    describe.each<Direction>(['to native', 'to hls.js'])('%s', (direction) => {
+      it('reports nothing for it, and leaves no flag to swallow a direct start', async () => {
+        await startOn(direction);
+        const first = deferredPlay();
+        const command = corePlay()();
+        await switchPipeline(direction);
+
+        first.reject();
+        await command;
+        getVideo().dispatchEvent(new Event('playing'));
+
+        expect(emitted('playback:play')).toHaveLength(1);
+        expect(emitted('playback:blocked')).toHaveLength(0);
+        await plugin.destroy();
+      });
+
+      it('keeps the flag of a command armed after the switch', async () => {
+        await startOn(direction);
+        const first = deferredPlay();
+        const commandA = corePlay()();
+        await switchPipeline(direction);
+        deferredPlay();
+        void corePlay()();
+
+        first.reject();
+        await commandA;
+        getVideo().dispatchEvent(new Event('playing'));
+
+        expect(emitted('playback:play')).toHaveLength(0);
+        expect(emitted('playback:blocked')).toHaveLength(0);
+        await plugin.destroy();
+      });
+    });
+
+    it('arms the dedupe before calling play, for a synchronous playing event', async () => {
+      await startOn('to native');
+      (HTMLVideoElement.prototype.play as ReturnType<typeof vi.fn>).mockImplementationOnce(function (
+        this: HTMLVideoElement
+      ) {
+        this.dispatchEvent(new Event('playing'));
+        return Promise.resolve();
+      });
+
+      await corePlay()();
+
+      expect(emitted('playback:play')).toHaveLength(0);
+      // Consumed: the next start is the element's own
+      getVideo().dispatchEvent(new Event('playing'));
+      expect(emitted('playback:play')).toHaveLength(1);
+      await plugin.destroy();
+    });
+
+    it('lets only the latest command clear the flag, and still reports each refusal', async () => {
+      await startOn('to native');
+      const first = deferredPlay();
+      const commandA = corePlay()();
+      const second = deferredPlay();
+      const commandB = corePlay()();
+
+      first.reject();
+      await commandA;
+      getVideo().dispatchEvent(new Event('playing'));
+      expect(emitted('playback:play')).toHaveLength(0);
+      expect(emitted('playback:blocked')).toHaveLength(1);
+
+      second.reject();
+      await commandB;
+      expect(emitted('playback:blocked')).toHaveLength(2);
+      getVideo().dispatchEvent(new Event('playing'));
+      expect(emitted('playback:play')).toHaveLength(1);
+      await plugin.destroy();
+    });
+
+    it('clears the flag when play() throws synchronously', async () => {
+      await startOn('to native');
+      (HTMLVideoElement.prototype.play as ReturnType<typeof vi.fn>).mockImplementationOnce(() => {
+        throw new DOMException('blocked', 'NotAllowedError');
+      });
+
+      await corePlay()();
+      getVideo().dispatchEvent(new Event('playing'));
+
+      expect(emitted('playback:play')).toHaveLength(1);
+      expect(emitted('playback:blocked')).toHaveLength(1);
+      await plugin.destroy();
+    });
+
+    it('settles quietly when the fetch the play started is superseded in the same call', async () => {
+      const deferringPlugin = createHLSPlugin({ autoStartLoad: false });
+      const writes: Array<(key: string, value: unknown) => void> = [];
+      (api.setState as ReturnType<typeof vi.fn>).mockImplementation((key: string, value: unknown) => {
+        writes.forEach((listener) => listener(key, value));
+      });
+      (api.getState as ReturnType<typeof vi.fn>).mockImplementation((key: string) =>
+        key === 'airplayActive' ? true : undefined
+      );
+      await deferringPlugin.init(api);
+      await deferringPlugin.loadSource(SRC);
+      // A deferred first fetch writes no state itself, so replace the source
+      // from the classifier-independent hook point: the element's load()
+      let replaced = false;
+      (HTMLVideoElement.prototype.load as ReturnType<typeof vi.fn>).mockImplementation(() => {
+        if (replaced || !getVideo().getAttribute('src')) return;
+        replaced = true;
+        void deferringPlugin.loadSource(SRC);
+      });
+      const original = HTMLVideoElement.prototype.play as ReturnType<typeof vi.fn>;
+      original.mockClear();
+
+      await corePlay()();
+
+      expect(replaced).toBe(true);
+      expect(original).not.toHaveBeenCalled();
+      expect(api.logger.warn).not.toHaveBeenCalledWith('Play failed', expect.anything());
+      expect(api.emit).not.toHaveBeenCalledWith('playback:blocked', expect.anything());
+      await deferringPlugin.destroy();
+    });
+
+    it('rejects a switch superseded from its own media:loaded', async () => {
+      await plugin.init(api);
+      await loadWithHlsJs();
+      let next: Promise<void> | null = null;
+      (api.emit as ReturnType<typeof vi.fn>).mockImplementation((event: string) => {
+        if (event === 'media:loaded' && !next) {
+          next = plugin.loadSource('http://example.com/next.m3u8');
+          next.catch(() => {});
+        }
+      });
+      const outcome = plugin.switchToNative().then(
+        () => 'resolved',
+        (error: Error) => error.message
+      );
+      await flush();
+      getVideo().dispatchEvent(new Event('loadedmetadata'));
+
+      expect(await outcome).toMatch(/HLS load cancelled/);
+      await plugin.destroy();
+    });
   });
 
   /**
@@ -601,6 +863,60 @@ describe('HLS provider switches', () => {
       expect(outcome.status).toBe('resolved');
       expect(stateWrites('playbackState')).not.toContain('ready');
       expect(api.emit).not.toHaveBeenCalledWith('error', expect.anything());
+    });
+
+    it('takes over the user load when switchToHlsJs runs synchronously during initial native attach', async () => {
+      const state: Record<string, unknown> = { live: false, muted: true, volume: 0.25 };
+      let switched = false;
+      let toHlsJs: Promise<void> | undefined;
+
+      (api.getState as ReturnType<typeof vi.fn>).mockImplementation((key: string) => {
+        if (key === 'airplayActive') return airplay_active;
+        return state[key];
+      });
+      (api.setState as ReturnType<typeof vi.fn>).mockImplementation(
+        (key: string, value: unknown) => {
+          state[key] = value;
+          // `attachNative` -> `mediaTypeClassifier.beginSource(src)` fires before `awaitUserLoad`
+          if (key === 'mediaType' && !switched) {
+            switched = true;
+            airplay_active = false;
+            toHlsJs = plugin.switchToHlsJs();
+          }
+        }
+      );
+
+      await plugin.init(api);
+      const loadStub = HTMLVideoElement.prototype.load as ReturnType<typeof vi.fn>;
+      loadStub.mockClear();
+
+      const userLoad = plugin.loadSource(SRC);
+      const video = getVideo();
+      expect(switched).toBe(true);
+      expect(video.getAttribute('src')).toBeNull();
+      expect(loadStub).not.toHaveBeenCalled();
+
+      await flush();
+      expect(created).toHaveLength(1);
+      fireManifest(created[created.length - 1]);
+      await flush();
+
+      await expect(toHlsJs).resolves.toBeUndefined();
+      await expect(userLoad).resolves.toBeUndefined();
+      expect(plugin.isNativeHLS()).toBe(false);
+      expect(state.playbackState).toBe('ready');
+      expect(state.buffering).toBe(false);
+      expect(video.getAttribute('src')).toBeNull();
+      expect(loadStub).not.toHaveBeenCalled();
+      expect(api.emit).not.toHaveBeenCalledWith('error', expect.anything());
+
+      await plugin.destroy();
+      expect(created[0].instance.destroy).toHaveBeenCalledTimes(1);
+      (api.emit as ReturnType<typeof vi.fn>).mockClear();
+      (api.setState as ReturnType<typeof vi.fn>).mockClear();
+      video.dispatchEvent(new Event('playing'));
+      expect(api.emit).not.toHaveBeenCalled();
+      expect(api.setState).not.toHaveBeenCalled();
     });
   });
 });

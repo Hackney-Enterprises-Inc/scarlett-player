@@ -270,7 +270,9 @@ export function buildCueCss(scopeSelector: string, style: CaptionStyle): string 
 
 /**
  * Styles held in memory for keys `localStorage` refused, so a choice still
- * reaches players created later on the same page.
+ * reaches players created later on the same page. A held style is the whole
+ * result of a refused commit, or of field edits laid over storage once it could
+ * be read again.
  *
  * A `null` entry means the key was deliberately cleared and storage never
  * heard about it, so a read must not fall back to the value still sitting in
@@ -294,50 +296,35 @@ const memoryStyles = new Map<string, CaptionStyle | null>();
 const knownRaw = new Map<string, string | null>();
 
 /**
- * Read the viewer's saved caption style.
- *
- * The viewer's most recent action on this key wins unless a storage change
- * observed after it differs from what was last observed.
- *
- * Never throws. A value held in memory because `localStorage` refused a write
- * or a removal wins while storage is unreadable, or still holds what it held
- * when the write failed, so a stale value - or a reset preference - cannot
- * come back for the next player. It does not mask storage for good: when a
- * read finds storage holding something else (another tab saved, or storage
- * came back changed), storage wins and the held value is dropped. When the
- * failed write or removal came while storage could not be read either, no
- * baseline is knowable, so the first readable answer becomes the baseline and
- * the held value stays until storage changes after that. A blocked
- * `localStorage` (sandboxed iframe, Safari private mode) therefore falls back
- * to the in-memory copy from {@link writeStoredStyle}. Stored data is
- * untrusted: malformed JSON, an unknown version and invalid fields are all
- * dropped.
- *
- * @param key - Storage key
- * @returns The saved style, or an empty object when there is none
+ * Field edits made while a key could not be read, oldest first. They are kept
+ * apart from any {@link memoryStyles} entry: that one is judged against its
+ * baseline when reads recover, and these are then laid over whatever survives.
  */
-export function readStoredStyle(key: string): CaptionStyle {
-  const held = memoryStyles.get(key);
-  let raw: string | null;
+const pendingEdits = new Map<string, CaptionStylePatch[]>();
 
-  try {
-    raw = localStorage.getItem(key);
-  } catch {
-    if (held === undefined || held === null) return {};
-    return { ...held };
+/**
+ * Apply validated field edits to a style.
+ *
+ * @param style - Style to start from; not modified
+ * @param patch - Valid values to set, and `null` for fields to delete
+ * @returns The edited copy
+ */
+export function applyStylePatch(style: CaptionStyle, patch: CaptionStylePatch): CaptionStyle {
+  const next: Record<string, unknown> = { ...style };
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === null) delete next[key];
+    else next[key] = value;
   }
+  return next as CaptionStyle;
+}
 
-  if (held !== undefined) {
-    const unchanged = !knownRaw.has(key) || knownRaw.get(key) === raw;
-    knownRaw.set(key, raw);
-
-    if (unchanged) return held === null ? {} : { ...held };
-
-    memoryStyles.delete(key);
-  } else {
-    knownRaw.set(key, raw);
-  }
-
+/**
+ * Reduce a stored string to a style. Stored data is untrusted.
+ *
+ * @param raw - What storage holds, or null when the key is absent
+ * @returns The valid fields; empty for absent, malformed or unknown data
+ */
+function parseStoredStyle(raw: string | null): CaptionStyle {
   if (raw === null) return {};
 
   try {
@@ -353,7 +340,119 @@ export function readStoredStyle(key: string): CaptionStyle {
 }
 
 /**
- * Save the viewer's caption style as `{ v: 1, style }`, or delete it.
+ * Settle what this module holds for a key against what storage just answered.
+ * Writes nothing to storage.
+ *
+ * A held style stands while storage still has its baseline bytes (or takes
+ * these as the baseline when none is known) and is dropped otherwise. Edits
+ * queued while reads failed go on top, and the result is held against these
+ * bytes, so any later change in storage supersedes it.
+ *
+ * @param key - Storage key
+ * @param raw - What storage holds now
+ * @returns The style in effect for the key
+ */
+function reconcileStoredStyle(key: string, raw: string | null): CaptionStyle {
+  if (knownRaw.has(key) && knownRaw.get(key) !== raw) memoryStyles.delete(key);
+  knownRaw.set(key, raw);
+
+  const held = memoryStyles.get(key);
+  const base = held === undefined ? parseStoredStyle(raw) : { ...held };
+
+  const edits = pendingEdits.get(key);
+  if (!edits) return base;
+
+  pendingEdits.delete(key);
+  const result = edits.reduce(applyStylePatch, base);
+  memoryStyles.set(key, result);
+  return { ...result };
+}
+
+/**
+ * Read the viewer's saved caption style.
+ *
+ * The viewer's most recent action on this key wins unless a storage change
+ * observed after it differs from what was last observed.
+ *
+ * Never throws. A value held in memory because `localStorage` refused a write
+ * or a removal wins while storage is unreadable, or still holds what it held
+ * when the write failed, so a stale value - or a reset preference - cannot
+ * come back for the next player. It does not mask storage for good: when a
+ * read finds storage holding something else (another tab saved, or storage
+ * came back changed), storage wins and the held value is dropped. When the
+ * failed write or removal came while storage could not be read either, no
+ * baseline is knowable, so the first readable answer becomes the baseline and
+ * the held value stays until storage changes after that. A blocked
+ * `localStorage` (sandboxed iframe, Safari private mode) therefore falls back
+ * to the in-memory copy from {@link editStoredStyle} and
+ * {@link writeStoredStyle}. Stored data is untrusted: malformed JSON, an
+ * unknown version and invalid fields are all dropped.
+ *
+ * While storage cannot be read, the answer is the last trustworthy base (the
+ * held value, else what storage last held) with the edits made since, in
+ * order. The first read that succeeds lays those edits over whatever then
+ * stands. Reading never writes to storage.
+ *
+ * @param key - Storage key
+ * @returns The saved style, or an empty object when there is none
+ */
+export function readStoredStyle(key: string): CaptionStyle {
+  let raw: string | null;
+
+  try {
+    raw = localStorage.getItem(key);
+  } catch {
+    const held = memoryStyles.get(key);
+    const base = held === undefined ? parseStoredStyle(knownRaw.get(key) ?? null) : { ...held };
+    return (pendingEdits.get(key) ?? []).reduce(applyStylePatch, base);
+  }
+
+  return reconcileStoredStyle(key, raw);
+}
+
+/**
+ * Merge field edits into the saved style, as storage holds it now, so that
+ * players sharing a key keep each other's choices. An empty result removes the
+ * key. Edits to the same field apply in call order. Two tabs that both read
+ * before either writes can still lose one tab's edit: `localStorage` has no
+ * transaction.
+ *
+ * Never throws. While storage cannot be read, the edits are kept in memory
+ * only, even if a write would work, since there is no base to merge them into.
+ * When the write is refused, the merged result is held against the bytes it
+ * was merged from, under the rules of {@link readStoredStyle}.
+ *
+ * @param key - Storage key
+ * @param patch - Validated values to set, and `null` for fields to delete
+ */
+export function editStoredStyle(key: string, patch: CaptionStylePatch): void {
+  let raw: string | null;
+
+  try {
+    raw = localStorage.getItem(key);
+  } catch {
+    pendingEdits.set(key, [...(pendingEdits.get(key) ?? []), { ...patch }]);
+    return;
+  }
+
+  const merged = applyStylePatch(reconcileStoredStyle(key, raw), patch);
+  const empty = Object.keys(merged).length === 0;
+
+  try {
+    const next = empty ? null : JSON.stringify({ v: STORAGE_VERSION, style: merged });
+    if (next === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, next);
+    knownRaw.set(key, next);
+    memoryStyles.delete(key);
+  } catch {
+    memoryStyles.set(key, empty ? null : merged);
+  }
+}
+
+/**
+ * Replace the saved caption style with `{ v: 1, style }`, or delete it. Nothing
+ * is read or merged first, and edits still held in memory are superseded: this
+ * is what a reset uses. Field changes go through {@link editStoredStyle}.
  *
  * Never throws. When `localStorage` refuses the write, the value is held in
  * memory instead, and {@link readStoredStyle} prefers it over the value
@@ -373,6 +472,8 @@ export function readStoredStyle(key: string): CaptionStyle {
  * @param style - Style to save, or `null` to delete the saved style
  */
 export function writeStoredStyle(key: string, style: CaptionStyle | null): void {
+  pendingEdits.delete(key);
+
   try {
     if (style === null) {
       localStorage.removeItem(key);

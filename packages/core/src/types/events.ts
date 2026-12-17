@@ -79,8 +79,18 @@ export interface PlayerEventMap {
   'playback:ratechange': { rate: number };
 
   // === Media Events ===
-  /** Media source loaded */
-  'media:loaded': { src: string; type: string };
+  /**
+   * Media source loaded.
+   *
+   * `reason` is absent on an ordinary load: a new or reloaded source, an error
+   * recovery, a reconnect or a provider switch. `'native-pause-resume'` marks
+   * the load that brings back a native live source the HLS provider released
+   * after a long pause (`nativePauseReleaseMs`). It is the same media for the
+   * same viewer, so per-viewer choices such as captions can be restored rather
+   * than set up again. It appears on one completed load per release, including
+   * one reached through a retry or reconnect after the resume failed.
+   */
+  'media:loaded': { src: string; type: string; reason?: 'native-pause-resume' };
 
   /** Media metadata loaded (duration, dimensions, etc.) */
   'media:loadedmetadata': { duration: number };
