@@ -1,5 +1,11 @@
 # @scarlett-player/captions
 
+## 1.28.2
+
+### Patch Changes
+
+- [#149](https://github.com/Hackney-Enterprises-Inc/scarlett-player/pull/149) [`25377ac`](https://github.com/Hackney-Enterprises-Inc/scarlett-player/commit/25377ac5b01a938f5cb6a004f5d744a513b436c0) Thanks [@alexhackney](https://github.com/alexhackney)! - A long pause on native HLS no longer turns off the captions a viewer chose, and players sharing saved caption styles no longer overwrite each other's choices.
+
 ## 1.28.1
 
 ## 1.28.0

@@ -1,5 +1,11 @@
 # @scarlett-player/analytics
 
+## 1.28.2
+
+### Patch Changes
+
+- [#149](https://github.com/Hackney-Enterprises-Inc/scarlett-player/pull/149) [`25377ac`](https://github.com/Hackney-Enterprises-Inc/scarlett-player/commit/25377ac5b01a938f5cb6a004f5d744a513b436c0) Thanks [@alexhackney](https://github.com/alexhackney)! - Add beacon burst cap (15/120-per-min token bucket), 429 Retry-After and exponential backoff with circuit breaker, heartbeat floor, and visibility-flush debounce.
+
 ## 1.28.1
 
 ## 1.28.0

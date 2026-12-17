@@ -1,5 +1,11 @@
 # @scarlett-player/audio-ui
 
+## 1.28.2
+
+### Patch Changes
+
+- [#149](https://github.com/Hackney-Enterprises-Inc/scarlett-player/pull/149) [`25377ac`](https://github.com/Hackney-Enterprises-Inc/scarlett-player/commit/25377ac5b01a938f5cb6a004f5d744a513b436c0) Thanks [@alexhackney](https://github.com/alexhackney)! - Defer `@scarlett-player/audio-ui` artist updates on `playlist:change` until the matching track source loads and preserve the committed artist across layout switches, preventing queue-only removals from overwriting the playing track's metadata; add initial-render empty track ID caption menu test coverage and style/doc cleanup in `@scarlett-player/ui`.
+
 ## 1.28.1
 
 ### Patch Changes

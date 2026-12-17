@@ -1,5 +1,7 @@
 # @scarlett-player/share
 
+## 1.28.2
+
 ## 1.28.1
 
 ## 1.28.0
