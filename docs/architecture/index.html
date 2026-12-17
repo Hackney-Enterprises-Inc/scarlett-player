@@ -46,7 +46,7 @@
       <a href="../#start">Get started</a>
       <a class="github" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player" target="_blank" rel="noopener">GitHub ↗</a>
     </nav>
-    <span class="version-badge" id="version">v1.28.1</span>
+    <span class="version-badge" id="version">v1.28.2</span>
   </header>
 
   <main id="main" class="docs wrap">
@@ -734,8 +734,17 @@ off, preserving one POST per beacon; opt-in sends a bounded
 is 1.19.1, so newer <code>data-analytics-anonymous</code>,
 <code>data-analytics-respect-dnt</code> and <code>data-analytics-batch</code> attributes only work
 when the embed bundle is separately repinned to a version that supports them;
-an attribute alone never enables analytics without <code>data-analytics-beacon-url</code>.
-See the <a href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/plugins/analytics/README.md">analytics README</a> for the
+an attribute alone never enables analytics without <code>data-analytics-beacon-url</code>.</p>
+<p>The transport uses a shared <strong>15-burst / 120-per-min (1-per-500ms) token
+bucket</strong> and a <strong>50-event FIFO drop-oldest queue</strong> across both unbatched and
+batched modes. On <strong>429</strong> it honours <code>Retry-After</code> (1s–300s; cross-origin
+endpoints need <code>Access-Control-Expose-Headers: Retry-After</code>), falling back to
+<strong>jittered exponential backoff</strong> (1s–30s, 0.5x–1.0x) for 5xx/network errors
+or unreadable headers. Failed payloads are never retried. <strong>5 consecutive
+failures</strong> open a <strong>300s circuit breaker</strong> that skips normal and unload sends
+until a single half-open probe succeeds. <code>heartbeatInterval</code> floors at
+<strong>1000ms</strong>, and the hide heartbeat is debounced to <strong>5000ms</strong> with a
+single-unit visibility flush. See the <a href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/plugins/analytics/README.md">analytics README</a> for the
 full accounting and wire contract.</p>
 <h2 id="error-and-reconnect-model"><a class="anchor" href="#error-and-reconnect-model">Error and reconnect model</a></h2>
 <p><code>ErrorHandler</code> normalises anything thrown into a <code>PlayerError</code>
@@ -829,19 +838,38 @@ not by an attempt count, which is why the payload reports
 0 disables), because live has no reconnect window and a reload that stalls
 again would otherwise start over. The clock starts at the first stall
 detection, survives <code>cancelReconnect(true)</code> after a &quot;successful&quot; reconnect and
-resets only on real playback progress. At the ceiling the same
+resets only on real playback progress. Stall-episode reconnect attempts are
+tracked across <code>cancelReconnect(true)</code> reloads and reported on
+<code>error:reconnect-exhausted</code>, fatal <code>detail.attempts</code> and
+<code>getDiagnostics().reconnectAttempts</code>. A late seek within 1 s of
+<code>stallTimeoutMs</code> gets a one-shot ~1 s grace re-check; at the ceiling the same
 <code>emitReconnectExhausted()</code> path runs with <code>detail.stalled: true</code>. Hidden,
 offline and paused time is not counted.</li>
 <li>The stall watchdog sums eligible check gaps without progress and arms at a
 source&#39;s first <code>playing</code>. It is not stopped by <code>playing: false</code>: a pause
 freezes the clock (nothing added, nothing reset), so a pause/play during a
-stall keeps detection running, and a resumed but buffering element counts. A
-finished seek re-bases the position, so its jump is not progress. A native
-live stream ticks at 1 s: at <code>liveStallNudgeMs</code> (4000) of stalled time
+stall keeps detection running, and a resumed but buffering element counts.
+Finished seeks and provider <code>currentTime</code> writes re-base the stall position
+without defeating the ceiling, and seek-only resets are bounded by an unpaused
+wall-time budget of one stall threshold (15 s by default) so repeated
+completed seeks without real progress cannot mask a stall (provider seeks
+never reset the stall clock). A
+native live stream ticks at 1 s (a late <code>live: true</code> upgrades the native
+watchdog to the 1 s fast path, folding the pre-upgrade gap, and downgrades on
+<code>EXT-X-ENDLIST</code>): at <code>liveStallNudgeMs</code> (4000) of stalled time
 <code>nudgeNativeLiveStall()</code> seeks to the sync position, reusing the clamp of
 <code>rejoinNativeLiveEdge()</code>, once per episode (and arms the ceiling), and at 15 s
 the stall hands off to <code>maybeScheduleReconnect()</code>. Suspension tolerance is
 <code>max(2 x tick, 10 s)</code>, for the check and for the ceiling timer.</li>
+<li>Reloads reconcile aborted seeks and refused resumes so state never drifts from
+the element. Aborted seeks are silently reconciled (<code>seeking: false</code>, no
+<code>playback:seeked</code>) when <code>!video.seeking</code> on <code>loadedmetadata</code>, <code>playing</code>,
+<code>MANIFEST_PARSED</code> or source release (and on terminal stall teardown).
+Post-reload <code>play()</code> refusal across reconnect, native recovery, retry resume
+and provider switches logs at info (never emits <code>playback:blocked</code> or
+<code>playback:pause</code>) and syncs <code>playing: false</code>, <code>paused: true</code>,
+<code>waiting: false</code>, <code>buffering: false</code> and <code>playbackState</code> (<code>&#39;paused&#39;</code> or
+<code>&#39;ready&#39;</code>).</li>
 <li>Native load has an attach half (<code>attachNative()</code>: element handlers and
 media-type evidence) and a fetch half (<code>fetchNative()</code>: <code>src</code>, the
 <code>loadTimeoutMs</code> watchdog, <code>loadedmetadata</code>). <code>loadNative()</code> runs both.
@@ -855,6 +883,17 @@ handlers off, <code>src</code> removed, <code>load()</code>), and the next play 
 provider reload that rejoins the live edge. <code>attemptReconnect()</code> on a paused,
 deferred or released native source loads nothing and ends the cycle with
 <code>error:recovered</code>.</li>
+<li>Only the pause timer marks a release. The one completed load that brings that
+source back, whether it is the resume itself or a later reconnect (also after
+a paused re-arm), emits <code>media:loaded</code> with <code>reason: &#39;native-pause-resume&#39;</code>;
+<code>cleanup()</code> and a failure nothing will retry drop the mark. All other
+<code>media:loaded</code> emits, from any provider, have no <code>reason</code>.</li>
+<li>State writes and emits run listeners synchronously, so the native load,
+recovery and reconnect paths check after each one that they still own the
+pipeline. A superseded load rejects, a superseded <code>play()</code> through the hook
+rejects with <code>AbortError</code> without playing, and an older reconnect attempt
+cannot mark a newer one finished. A retired play hook only forwards to the
+<code>play</code> it wrapped.</li>
 </ul>
 <p>For a scheduled reconnect cycle, the ordering a UI can rely on is one or more
 <code>error:reconnecting</code>, then
@@ -1053,7 +1092,7 @@ with <code>PIPELINE_ERROR_DECODE</code> a few seconds into part-driven playback.
       <a href="https://www.npmjs.com/package/@scarlett-player/core">npm ↗</a>
       <a href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/LICENSE">MIT license</a>
       <a href="../llms.txt" title="The documentation as Markdown, for AI coding agents">llms.txt</a>
-      <a id="release" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/releases/tag/v1.28.1">v1.28.1</a>
+      <a id="release" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/releases/tag/v1.28.2">v1.28.2</a>
     </div>
   </footer>
 </body>

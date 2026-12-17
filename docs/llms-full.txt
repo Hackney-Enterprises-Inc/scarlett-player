@@ -1,6 +1,6 @@
 # Scarlett Player
 
-> Open-source, plugin-based video and audio player for the web, written in TypeScript: HLS adaptive streaming, native formats, WHEP live playback, captions, chapters, clips and casting, with a Vue wrapper and a CDN embed. Published to npm as @scarlett-player/* packages, all at one version (currently 1.28.1). MIT licensed.
+> Open-source, plugin-based video and audio player for the web, written in TypeScript: HLS adaptive streaming, native formats, WHEP live playback, captions, chapters, clips and casting, with a Vue wrapper and a CDN embed. Published to npm as @scarlett-player/* packages, all at one version (currently 1.28.2). MIT licensed.
 
 # Scarlett Player - Architecture
 
@@ -623,7 +623,17 @@ is 1.19.1, so newer `data-analytics-anonymous`,
 `data-analytics-respect-dnt` and `data-analytics-batch` attributes only work
 when the embed bundle is separately repinned to a version that supports them;
 an attribute alone never enables analytics without `data-analytics-beacon-url`.
-See the [analytics README](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/plugins/analytics/README.md) for the
+
+The transport uses a shared **15-burst / 120-per-min (1-per-500ms) token
+bucket** and a **50-event FIFO drop-oldest queue** across both unbatched and
+batched modes. On **429** it honours `Retry-After` (1s–300s; cross-origin
+endpoints need `Access-Control-Expose-Headers: Retry-After`), falling back to
+**jittered exponential backoff** (1s–30s, 0.5x–1.0x) for 5xx/network errors
+or unreadable headers. Failed payloads are never retried. **5 consecutive
+failures** open a **300s circuit breaker** that skips normal and unload sends
+until a single half-open probe succeeds. `heartbeatInterval` floors at
+**1000ms**, and the hide heartbeat is debounced to **5000ms** with a
+single-unit visibility flush. See the [analytics README](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/plugins/analytics/README.md) for the
 full accounting and wire contract.
 
 ## Error and reconnect model
@@ -722,19 +732,38 @@ Recovery lives in the provider, not in core. In `@scarlett-player/hls`:
   0 disables), because live has no reconnect window and a reload that stalls
   again would otherwise start over. The clock starts at the first stall
   detection, survives `cancelReconnect(true)` after a "successful" reconnect and
-  resets only on real playback progress. At the ceiling the same
+  resets only on real playback progress. Stall-episode reconnect attempts are
+  tracked across `cancelReconnect(true)` reloads and reported on
+  `error:reconnect-exhausted`, fatal `detail.attempts` and
+  `getDiagnostics().reconnectAttempts`. A late seek within 1 s of
+  `stallTimeoutMs` gets a one-shot ~1 s grace re-check; at the ceiling the same
   `emitReconnectExhausted()` path runs with `detail.stalled: true`. Hidden,
   offline and paused time is not counted.
 - The stall watchdog sums eligible check gaps without progress and arms at a
   source's first `playing`. It is not stopped by `playing: false`: a pause
   freezes the clock (nothing added, nothing reset), so a pause/play during a
-  stall keeps detection running, and a resumed but buffering element counts. A
-  finished seek re-bases the position, so its jump is not progress. A native
-  live stream ticks at 1 s: at `liveStallNudgeMs` (4000) of stalled time
+  stall keeps detection running, and a resumed but buffering element counts.
+  Finished seeks and provider `currentTime` writes re-base the stall position
+  without defeating the ceiling, and seek-only resets are bounded by an unpaused
+  wall-time budget of one stall threshold (15 s by default) so repeated
+  completed seeks without real progress cannot mask a stall (provider seeks
+  never reset the stall clock). A
+  native live stream ticks at 1 s (a late `live: true` upgrades the native
+  watchdog to the 1 s fast path, folding the pre-upgrade gap, and downgrades on
+  `EXT-X-ENDLIST`): at `liveStallNudgeMs` (4000) of stalled time
   `nudgeNativeLiveStall()` seeks to the sync position, reusing the clamp of
   `rejoinNativeLiveEdge()`, once per episode (and arms the ceiling), and at 15 s
   the stall hands off to `maybeScheduleReconnect()`. Suspension tolerance is
   `max(2 x tick, 10 s)`, for the check and for the ceiling timer.
+- Reloads reconcile aborted seeks and refused resumes so state never drifts from
+  the element. Aborted seeks are silently reconciled (`seeking: false`, no
+  `playback:seeked`) when `!video.seeking` on `loadedmetadata`, `playing`,
+  `MANIFEST_PARSED` or source release (and on terminal stall teardown).
+  Post-reload `play()` refusal across reconnect, native recovery, retry resume
+  and provider switches logs at info (never emits `playback:blocked` or
+  `playback:pause`) and syncs `playing: false`, `paused: true`,
+  `waiting: false`, `buffering: false` and `playbackState` (`'paused'` or
+  `'ready'`).
 - Native load has an attach half (`attachNative()`: element handlers and
   media-type evidence) and a fetch half (`fetchNative()`: `src`, the
   `loadTimeoutMs` watchdog, `loadedmetadata`). `loadNative()` runs both.
@@ -748,6 +777,17 @@ Recovery lives in the provider, not in core. In `@scarlett-player/hls`:
   provider reload that rejoins the live edge. `attemptReconnect()` on a paused,
   deferred or released native source loads nothing and ends the cycle with
   `error:recovered`.
+- Only the pause timer marks a release. The one completed load that brings that
+  source back, whether it is the resume itself or a later reconnect (also after
+  a paused re-arm), emits `media:loaded` with `reason: 'native-pause-resume'`;
+  `cleanup()` and a failure nothing will retry drop the mark. All other
+  `media:loaded` emits, from any provider, have no `reason`.
+- State writes and emits run listeners synchronously, so the native load,
+  recovery and reconnect paths check after each one that they still own the
+  pipeline. A superseded load rejects, a superseded `play()` through the hook
+  rejects with `AbortError` without playing, and an older reconnect attempt
+  cannot mark a newer one finished. A retired play hook only forwards to the
+  `play` it wrapped.
 
 For a scheduled reconnect cycle, the ordering a UI can rely on is one or more
 `error:reconnecting`, then
@@ -2214,10 +2254,16 @@ each package to npm through trusted publishing (OIDC, no token), tags
 CDN through `scripts/upload-cdn.sh`. A merge without a changeset releases
 nothing and only rebuilds the demo. Versions are never bumped by hand.
 
-If a publish target fails, fix the cause and start the workflow again from
-Actions > Release > Run workflow on `main`. Packages already on npm are
-skipped. Do not use "Re-run jobs" on the failed run: it would version the old
-merge commit again and stop when `main` already has the release commit.
+If a step in the `release` job fails before the tag is created, fix the cause
+and start the workflow again from Actions > Release > Run workflow on `main`.
+Packages already on npm are skipped. Do not retry that run with "Re-run failed
+jobs": it would version the old merge commit again and stop when `main` already
+has the release commit.
+
+The `cdn` and `notify` jobs are the exception: they run only after `release`
+succeeded, which means the tag `v<version>` exists and `cdn-payload` is
+uploaded, so a fresh Run workflow finds the tag and skips them both. Retry
+failures in those two jobs with "Re-run failed jobs" instead.
 
 Slack release notifications are opt-in. When enabled, once a release is fully
 out (npm, demo, tag, GitHub release and CDN), the `notify` job posts one Slack

@@ -449,10 +449,16 @@ each package to npm through trusted publishing (OIDC, no token), tags
 CDN through `scripts/upload-cdn.sh`. A merge without a changeset releases
 nothing and only rebuilds the demo. Versions are never bumped by hand.
 
-If a publish target fails, fix the cause and start the workflow again from
-Actions > Release > Run workflow on `main`. Packages already on npm are
-skipped. Do not use "Re-run jobs" on the failed run: it would version the old
-merge commit again and stop when `main` already has the release commit.
+If a step in the `release` job fails before the tag is created, fix the cause
+and start the workflow again from Actions > Release > Run workflow on `main`.
+Packages already on npm are skipped. Do not retry that run with "Re-run failed
+jobs": it would version the old merge commit again and stop when `main` already
+has the release commit.
+
+The `cdn` and `notify` jobs are the exception: they run only after `release`
+succeeded, which means the tag `v<version>` exists and `cdn-payload` is
+uploaded, so a fresh Run workflow finds the tag and skips them both. Retry
+failures in those two jobs with "Re-run failed jobs" instead.
 
 Slack release notifications are opt-in. When enabled, once a release is fully
 out (npm, demo, tag, GitHub release and CDN), the `notify` job posts one Slack

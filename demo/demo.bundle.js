@@ -40763,7 +40763,14 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         /**
          * Re-apply the checked state of every choice in the open picker, in place.
          *
-         * @param isChecked - Whether the choice with this `data-id` is selected
+         * The callback takes the row's `data-id` (null when the row carries none)
+         * and the row `HTMLElement` itself, so a caller can decide from the row as
+         * well as the id: {@link SettingsMenu.updateCaptionsActiveStates} uses the
+         * row to tell the `Off` action apart from a real track whose id is `'off'`,
+         * which the `data-id` alone cannot.
+         *
+         * @param isChecked - Whether the choice with this `data-id` and row element
+         *   is selected
          */
         updateCheckedStates(isChecked) {
           this.panel.querySelectorAll('[role="menuitemradio"]').forEach((item) => {
@@ -43046,7 +43053,14 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       api.setState("paused", false);
       syncEndedFromElement();
     });
+    const reconcileAbortedSeeking = () => {
+      if (!video.seeking && api.getState("seeking")) {
+        api.setState("seeking", false);
+        options?.onSeekingReconciled?.();
+      }
+    };
     addHandler("playing", () => {
+      reconcileAbortedSeeking();
       api.setState("playing", true);
       api.setState("paused", false);
       api.setState("waiting", false);
@@ -43146,6 +43160,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       api.emit("playback:ratechange", { rate: video.playbackRate });
     });
     addHandler("loadedmetadata", () => {
+      reconcileAbortedSeeking();
       api.setState("duration", video.duration);
     });
     addHandler("error", () => {
@@ -43444,6 +43459,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
   var SUSPEND_GAP_FLOOR_MS = 1e4;
   var NATIVE_LIVE_TICK_MS = 1e3;
   var DEFAULT_LIVE_STALL_NUDGE_MS = 4e3;
+  var STALL_REBASE_GRACE_MS = 1e3;
   var LOAD_TIMEOUT_MESSAGE = "Video took too long to load (network timeout)";
   function buildLoadTimeoutError(attempts) {
     return {
@@ -43508,11 +43524,15 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
     let reconnectTriggerError = null;
     let reconnectExhausted = false;
     let isReconnecting = false;
+    let isRecoveringNative = false;
+    let recoveringNativeSession = 0;
     let isLiveClassified = false;
     let stallWatchdogTimer = null;
+    let watchdogFastPath = false;
     let lastStallCheckPosition = 0;
     let stallCeilingTimer = null;
     let stallStartedAt = 0;
+    let stallReconnectAttempts = 0;
     let seekingSince = 0;
     let lastCheckRanAt = 0;
     let lastCheckPausedClock = 0;
@@ -43522,6 +43542,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
     let nudgedThisStall = false;
     let providerSeekActive = false;
     let seekedSinceCheck = false;
+    let seekOnlyElapsedMs = 0;
     let stallSeekedCleanup = null;
     let pausedTotalMs = 0;
     let pausedSince = 0;
@@ -43529,8 +43550,14 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
     let stallStartedPausedClock = 0;
     let stallStartedPosition = 0;
     let stallCeilingRebaseCleanup = null;
+    let stallRebasedAt = 0;
+    let stallRebaseGraceUsed = false;
     let nativePhase = "none";
     let removePlayHook = null;
+    let playArmId = 0;
+    let pauseResumePending = false;
+    let playCommandId = 0;
+    let reconnectAttemptId = 0;
     let pauseReleaseTimer = null;
     let reloadErrorReported = false;
     const readLiveMetrics = () => {
@@ -43586,6 +43613,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
     };
     const nudgeNativeLiveStall = () => {
       if (!video || !isNative || !api?.getState("live")) return false;
+      if (video.seeking || api.getState("seeking")) return false;
       const metrics = readLiveMetrics();
       if (!metrics) return false;
       const target = nativeLiveRejoinTarget(video, metrics);
@@ -43596,6 +43624,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       });
       providerSeekActive = true;
       lastStallCheckPosition = target;
+      if (stallStartedAt !== 0) stallStartedPosition = target;
       video.currentTime = target;
       return true;
     };
@@ -43618,6 +43647,9 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         if (metrics.atEdge) return;
         const target = nativeLiveRejoinTarget(media, metrics);
         if (target === void 0) return;
+        providerSeekActive = true;
+        lastStallCheckPosition = target;
+        if (stallStartedAt !== 0) stallStartedPosition = target;
         media.currentTime = target;
       };
       for (const event of events) media.addEventListener(event, rejoin);
@@ -43661,6 +43693,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         retryTimeout = null;
       }
       stopStallWatchdog();
+      providerSeekActive = false;
       clearPauseReleaseTimer();
       removePlayHook?.();
       if (hls) {
@@ -43678,8 +43711,17 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       errorCount = 0;
       errorWindowStart = 0;
       reloadErrorReported = false;
+      isRecoveringNative = false;
+      recoveringNativeSession = 0;
       nativePhase = "none";
+      pauseResumePending = false;
       stallCountable = false;
+      stallReconnectAttempts = 0;
+      stallRebasedAt = 0;
+      stallRebaseGraceUsed = false;
+      providerSeekActive = false;
+      seekOnlyElapsedMs = 0;
+      api?.setState("seeking", false);
       lastLevelDetails = null;
       lastLiveMetrics = null;
       lastKnownTargetLatency = null;
@@ -43692,6 +43734,26 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       const volume = api.getState("volume");
       if (muted !== void 0) video.muted = muted;
       if (volume !== void 0) video.volume = volume;
+    };
+    const resumePlaybackAfterReload = async (session, context, media) => {
+      const el = media ?? video;
+      if (!el) return;
+      try {
+        await el.play();
+      } catch (err) {
+        if (session !== loadSession || !api) return;
+        const reason = err instanceof Error ? err.message || err.name : String(err);
+        api.logger.info(`${context}: resume refused; waiting for the viewer`, { reason });
+        if (el.paused) {
+          api.setState("playing", false);
+          api.setState("paused", true);
+          api.setState("playbackState", stallCountable ? "paused" : "ready");
+          api.setState("waiting", false);
+          api.setState("buffering", false);
+          syncPaused(true);
+          onPausedChanged(true);
+        }
+      }
     };
     const reportUserLoad = (ticket, session, failed, error) => {
       if (ticket.done || ticket.session !== session) return;
@@ -43710,27 +43772,32 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         (error) => reportUserLoad(ticket, session, true, error)
       );
     };
-    const awaitUserLoad = (session, load) => {
+    const beginUserLoad = (session) => {
+      let settleResolve = () => {
+      };
+      let settleReject = () => {
+      };
       const promise = new Promise((resolve2, reject) => {
-        const ticket = {
-          session,
-          takenOver: false,
-          done: false,
-          resolve: (owner) => {
-            ticket.done = true;
-            if (pendingUserLoad === ticket) pendingUserLoad = null;
-            resolve2(owner);
-          },
-          reject: (error) => {
-            ticket.done = true;
-            if (pendingUserLoad === ticket) pendingUserLoad = null;
-            reject(error);
-          }
-        };
-        pendingUserLoad = ticket;
-        trackUserLoad(ticket, session, load);
+        settleResolve = resolve2;
+        settleReject = reject;
       });
-      return promise;
+      const ticket = {
+        session,
+        takenOver: false,
+        done: false,
+        resolve: (owner) => {
+          ticket.done = true;
+          if (pendingUserLoad === ticket) pendingUserLoad = null;
+          settleResolve(owner);
+        },
+        reject: (error) => {
+          ticket.done = true;
+          if (pendingUserLoad === ticket) pendingUserLoad = null;
+          settleReject(error);
+        }
+      };
+      pendingUserLoad = ticket;
+      return { ticket, promise };
     };
     const releaseUserLoad = (reason) => {
       const ticket = pendingUserLoad;
@@ -43874,6 +43941,8 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       const detail = buildErrorDetail(error, retriesExhausted);
       if (canAutoReconnect(error) && !reconnectExhausted) {
         detail.reconnecting = true;
+      } else {
+        pauseResumePending = false;
       }
       api?.emit("error", {
         code: mapFatalErrorCode(error),
@@ -44011,9 +44080,13 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       const session = ++loadSession;
       const saved_src = currentSrc;
       const was_live = api?.getState("live") ?? false;
+      const wasPausedBeforeReload = api?.getState("paused") === true;
+      isRecoveringNative = true;
+      recoveringNativeSession = session;
       try {
         teardownPipeline(new Error("HLS load cancelled: native error recovery"));
         api?.setState("playbackState", "loading");
+        if (session !== loadSession) return;
         await loadNative(saved_src, false, {
           phase: "recovery",
           attempt: networkRetryCount + mediaRetryCount
@@ -44022,27 +44095,39 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         if (was_live) {
           rejoinNativeLiveEdge();
         } else if (video && resumePosition > 0) {
+          if (stallStartedAt !== 0) stallStartedPosition = resumePosition;
           video.currentTime = resumePosition;
         }
         api?.setState("playbackState", "ready");
+        if (session !== loadSession) return;
         api?.setState("buffering", false);
-        try {
-          await video?.play();
-        } catch (e) {
-          api?.logger.info("Native error recovery: resume refused; waiting for the viewer", {
-            reason: e?.name
-          });
+        if (session !== loadSession) return;
+        const wasPaused = wasPausedBeforeReload || api?.getState("paused") === true;
+        if (!wasPaused) {
+          if (stallCountable) startStallWatchdog();
+          await resumePlaybackAfterReload(session, "Native error recovery");
+        } else {
+          syncPaused(true);
+          onPausedChanged(true);
         }
       } catch {
         if (session !== loadSession) return;
         api?.logger.warn("Native error recovery attempt failed");
         handleNativeFatalError(error, resumePosition);
+      } finally {
+        if (recoveringNativeSession === session) {
+          isRecoveringNative = false;
+        }
       }
     };
     const loadNative = async (src, initial = false, reload) => {
-      return fetchNative(src, initial, attachNative(src, reload));
+      const session = loadSession;
+      const attachment = attachNative(src, reload);
+      if (session !== loadSession) throw new Error("HLS load cancelled");
+      return fetchNative(src, initial, attachment);
     };
     const attachNative = (src, reload) => {
+      const session = loadSession;
       const videoEl = getOrCreateVideo();
       isNative = true;
       const attachment = { videoEl, reloadInFlight: reload !== void 0 };
@@ -44054,11 +44139,16 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
             const report = !reloadErrorReported;
             reloadErrorReported = true;
             return { phase: reload.phase, attempt: reload.attempt, report };
+          },
+          onSeekingReconciled: () => {
+            if (stallStartedAt !== 0) {
+              stallStartedPosition = videoEl.currentTime;
+            }
           }
         });
       }
       mediaTypeClassifier?.beginSource(src);
-      mediaTypeClassifier?.attach(videoEl);
+      if (session === loadSession) mediaTypeClassifier?.attach(videoEl);
       return attachment;
     };
     const fetchNative = (src, initial, attachment, playAfterRetry = false) => {
@@ -44125,11 +44215,25 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
             removeFatalListener();
             previous_cleanup?.();
           };
+          const superseded = () => {
+            if (session === loadSession && videoEl === video) return false;
+            reject(new Error("HLS load cancelled"));
+            return true;
+          };
           api?.setState("source", { src, type: "application/x-mpegURL" });
-          api?.emit("media:loaded", { src, type: "application/x-mpegURL" });
+          if (superseded()) return;
+          const resumed = pauseResumePending;
+          pauseResumePending = false;
+          api?.emit("media:loaded", {
+            src,
+            type: "application/x-mpegURL",
+            ...resumed ? { reason: "native-pause-resume" } : {}
+          });
+          if (superseded()) return;
           if (retried && playAfterRetry) {
-            if (api?.getState("paused") !== true) void videoEl.play().catch(() => {
-            });
+            if (api?.getState("paused") !== true) {
+              void resumePlaybackAfterReload(session, "Native retry resume", videoEl);
+            }
           }
           resolve2();
         };
@@ -44219,9 +44323,18 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       isNative = false;
       hls = loader.createHlsInstance(buildHlsConfig());
       if (api) {
-        cleanupVideoEvents = setupVideoEventHandlers(videoEl, api, readLiveMetrics, playbackGate);
+        cleanupVideoEvents = setupVideoEventHandlers(videoEl, api, readLiveMetrics, playbackGate, {
+          onSeekingReconciled: () => {
+            if (stallStartedAt !== 0) {
+              stallStartedPosition = videoEl.currentTime;
+            }
+          }
+        });
       }
       mediaTypeClassifier?.beginSource(src);
+      if (session !== loadSession || !api) {
+        throw new Error("HLS load cancelled");
+      }
       mediaTypeClassifier?.attach(videoEl);
       return new Promise((resolve2, reject) => {
         if (!hls || !api) {
@@ -44252,6 +44365,12 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           onManifestParsed: (_levels, manifestData) => {
             if (session !== loadSession) return;
             mediaTypeClassifier?.noteManifestParsed(manifestData);
+            if (!videoEl.seeking && api?.getState("seeking")) {
+              api.setState("seeking", false);
+              if (stallStartedAt !== 0) {
+                stallStartedPosition = videoEl.currentTime;
+              }
+            }
             if (!resolved) {
               resolved = true;
               releaseAbort();
@@ -44336,7 +44455,10 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       });
     };
     const cancelReconnect = (keepStall = false) => {
-      if (!keepStall) clearStallCeiling();
+      if (!keepStall) {
+        clearStallCeiling();
+        stallReconnectAttempts = 0;
+      }
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
@@ -44369,8 +44491,12 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       return pausedTotalMs + (pausedSince !== 0 ? Date.now() - pausedSince : 0);
     };
     const armStallCeiling = () => {
+      if (stallStartedAt !== 0) return;
+      stallReconnectAttempts = 0;
+      stallRebasedAt = 0;
+      stallRebaseGraceUsed = false;
       const ceilingMs = mergedConfig.stallTimeoutMs ?? 0;
-      if (ceilingMs <= 0 || stallStartedAt !== 0) return;
+      if (ceilingMs <= 0) return;
       stallStartedAt = Date.now();
       stallStartedPausedClock = pausedClock();
       stallStartedPosition = video?.currentTime ?? 0;
@@ -44380,6 +44506,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       if (media) {
         const rebase = () => {
           stallStartedPosition = media.currentTime;
+          stallRebasedAt = Date.now();
         };
         media.addEventListener("seeked", rebase);
         media.addEventListener("loadedmetadata", rebase);
@@ -44389,7 +44516,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         };
       }
     };
-    const clearStallCeiling = () => {
+    const clearStallCeiling = (keepAttempts = false) => {
       stallCeilingRebaseCleanup?.();
       stallCeilingRebaseCleanup = null;
       if (stallCeilingTimer) {
@@ -44397,6 +44524,11 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         stallCeilingTimer = null;
       }
       stallStartedAt = 0;
+      stallRebasedAt = 0;
+      stallRebaseGraceUsed = false;
+      if (!keepAttempts) {
+        stallReconnectAttempts = 0;
+      }
     };
     const onStallCeiling = () => {
       stallCeilingTimer = null;
@@ -44412,7 +44544,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         clearStallCeiling();
         return;
       }
-      if (video && !api.getState("seeking") && video.currentTime - stallStartedPosition > 0.5) {
+      if (video && !isReconnecting && !isRecoveringNative && !reconnectTimer && !video.seeking && !api.getState("seeking") && video.currentTime - stallStartedPosition > 0.5) {
         api.logger.info("Stall ceiling found playback advancing; the stall is over");
         clearStallCeiling();
         if (stallCountable && !isReconnecting && !reconnectTimer) startStallWatchdog();
@@ -44430,7 +44562,15 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         stallStartedAt = Date.now();
         stallStartedPausedClock = pausedClock();
         stallStartedPosition = video?.currentTime ?? 0;
+        stallRebasedAt = 0;
+        stallRebaseGraceUsed = false;
         stallCeilingTimer = setTimeout(onStallCeiling, ceilingMs);
+        return;
+      }
+      if (!isReconnecting && !isRecoveringNative && !reconnectTimer && !stallRebaseGraceUsed && stallRebasedAt > 0 && Date.now() - stallRebasedAt < STALL_REBASE_GRACE_MS) {
+        stallRebaseGraceUsed = true;
+        const graceMs = Math.max(100, STALL_REBASE_GRACE_MS - (Date.now() - stallRebasedAt));
+        stallCeilingTimer = setTimeout(onStallCeiling, graceMs);
         return;
       }
       api.logger.warn(`Playback stalled for ${Math.round(elapsed / 1e3)}s, giving up`);
@@ -44442,26 +44582,129 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       loadSession++;
       teardownPipeline(new Error("HLS load cancelled: playback stalled"));
       isReconnecting = false;
-      clearStallCeiling();
-      emitReconnectExhausted(elapsed, mergedConfig.stallTimeoutMs ?? 0, true);
+      isRecoveringNative = false;
+      recoveringNativeSession = 0;
+      if (api.getState("seeking")) {
+        api.setState("seeking", false);
+      }
+      const stallAttempts = Math.max(stallReconnectAttempts, reconnectAttempts);
+      stallReconnectAttempts = stallAttempts;
+      clearStallCeiling(true);
+      emitReconnectExhausted(elapsed, mergedConfig.stallTimeoutMs ?? 0, true, stallAttempts);
     };
-    const startStallWatchdog = () => {
-      if (!video || stallWatchdogTimer) return;
-      stallSeekedCleanup?.();
-      stallSeekedCleanup = null;
-      lastStallCheckPosition = video.currentTime;
+    const getWatchdogThreshold = () => {
+      const levelTargetDuration = hls?.targetDuration ?? hls?.levels?.[hls?.currentLevel]?.details?.targetduration ?? 0;
+      const targetDuration = Math.max(15, 4 * (levelTargetDuration || 0) || 15);
+      return { targetDuration, thresholdMs: targetDuration * 1e3 };
+    };
+    const resetWatchdogClock = (keepSeekingSince = false) => {
       stalledMs = 0;
       nudgedThisStall = false;
       providerSeekActive = false;
+      lastStallCheckPosition = video?.currentTime ?? 0;
+      if (!keepSeekingSince) seekingSince = 0;
+    };
+    const foldWatchdogGap = (thresholdMs) => {
+      if (!video || !api) return { countable: false, stuckSeeking: false };
+      const ranAt = Date.now();
+      const sinceLastCheck = ranAt - lastCheckRanAt;
+      const late = sinceLastCheck > Math.max(2 * stallCheckIntervalMs, SUSPEND_GAP_FLOOR_MS);
+      lastCheckRanAt = ranAt;
+      const pausedNow = pausedClock();
+      const pausedInTick = pausedNow - lastCheckPausedClock;
+      lastCheckPausedClock = pausedNow;
+      if (late) {
+        api.logger.info("Stall check ran late; page was suspended, not stalled", {
+          sinceLastCheckMs: Math.round(sinceLastCheck)
+        });
+        resetWatchdogClock();
+        seekOnlyElapsedMs = 0;
+        seekedSinceCheck = false;
+        return { countable: false, stuckSeeking: false };
+      }
+      if (api.getState("paused")) {
+        if (providerSeekActive && !api.getState("seeking") && !video.seeking) {
+          providerSeekActive = false;
+        }
+        lastStallCheckPosition = video.currentTime;
+        seekedSinceCheck = false;
+        seekingSince = 0;
+        return { countable: false, stuckSeeking: false };
+      }
+      const isSeeking = Boolean(api.getState("seeking"));
+      const eligible = stallCountable && !api.getState("ended") && stallCheckable();
+      let stuckSeeking = false;
+      if (eligible && isSeeking) {
+        if (seekingSince === 0) seekingSince = ranAt;
+        stuckSeeking = ranAt - seekingSince >= thresholdMs;
+      } else {
+        seekingSince = 0;
+      }
+      const viewerSeeking = isSeeking && !providerSeekActive;
+      if (!eligible) {
+        resetWatchdogClock(true);
+        seekOnlyElapsedMs = 0;
+        seekedSinceCheck = false;
+        return { countable: false, stuckSeeking: false };
+      }
+      const tickStallMs = Math.max(0, sinceLastCheck - pausedInTick);
+      if (viewerSeeking && !stuckSeeking) {
+        if (seekOnlyElapsedMs > 0) {
+          seekOnlyElapsedMs += tickStallMs;
+        }
+        resetWatchdogClock(true);
+        seekedSinceCheck = false;
+        return { countable: false, stuckSeeking: false };
+      }
+      const positionDelta = video.currentTime - lastStallCheckPosition;
+      const madeProgress = !stuckSeeking && positionDelta > 0.5;
+      let didSeekOnlyReset = false;
+      if (seekedSinceCheck) {
+        seekedSinceCheck = false;
+        if (!providerSeekActive && !madeProgress) {
+          if (seekOnlyElapsedMs < thresholdMs) {
+            stalledMs = 0;
+            nudgedThisStall = false;
+          }
+          didSeekOnlyReset = true;
+        }
+      }
+      if (providerSeekActive && !isSeeking) providerSeekActive = false;
+      if (madeProgress) {
+        stalledMs = 0;
+        nudgedThisStall = false;
+        providerSeekActive = false;
+        seekOnlyElapsedMs = 0;
+        lastStallCheckPosition = video.currentTime;
+        clearStallCeiling();
+        return { countable: false, stuckSeeking: false };
+      }
+      if (didSeekOnlyReset || seekOnlyElapsedMs > 0) {
+        seekOnlyElapsedMs += tickStallMs;
+      }
+      stalledMs += tickStallMs;
+      return { countable: true, stuckSeeking };
+    };
+    const startStallWatchdog = (preserveClock = false) => {
+      if (!video || stallWatchdogTimer) return;
+      stallSeekedCleanup?.();
+      stallSeekedCleanup = null;
+      providerSeekActive = providerSeekActive && Boolean(video.seeking || api?.getState("seeking"));
       seekedSinceCheck = false;
-      seekingSince = 0;
+      if (!preserveClock) {
+        lastStallCheckPosition = video.currentTime;
+        stalledMs = 0;
+        nudgedThisStall = false;
+        seekOnlyElapsedMs = 0;
+        seekingSince = 0;
+        lastCheckRanAt = Date.now();
+        lastCheckPausedClock = pausedClock();
+      }
       const fastPath = isNative && api?.getState("live") === true;
-      const levelTargetDuration = hls?.targetDuration ?? hls?.levels?.[hls?.currentLevel]?.details?.targetduration ?? 0;
-      const targetDuration = Math.max(15, 4 * (levelTargetDuration || 0) || 15);
-      const checkInterval = fastPath ? NATIVE_LIVE_TICK_MS : Math.min(targetDuration * 1e3, 3e4);
+      watchdogFastPath = fastPath;
+      const { targetDuration, thresholdMs } = getWatchdogThreshold();
+      const checkInterval = fastPath ? NATIVE_LIVE_TICK_MS : Math.min(thresholdMs, 3e4);
       stallCheckIntervalMs = checkInterval;
-      lastCheckRanAt = Date.now();
-      lastCheckPausedClock = pausedClock();
       const media = video;
       const onSeeked = () => {
         lastStallCheckPosition = media.currentTime;
@@ -44472,75 +44715,14 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       const schedule = () => {
         stallWatchdogTimer = setTimeout(check, checkInterval);
       };
-      const resetClock = (keepSeekingSince = false) => {
-        stalledMs = 0;
-        nudgedThisStall = false;
-        providerSeekActive = false;
-        lastStallCheckPosition = video?.currentTime ?? 0;
-        if (!keepSeekingSince) seekingSince = 0;
-      };
       const check = () => {
         if (!video || !api) return;
-        const ranAt = Date.now();
-        const sinceLastCheck = ranAt - lastCheckRanAt;
-        const late = sinceLastCheck > Math.max(2 * checkInterval, SUSPEND_GAP_FLOOR_MS);
-        lastCheckRanAt = ranAt;
-        const pausedNow = pausedClock();
-        const pausedInTick = pausedNow - lastCheckPausedClock;
-        lastCheckPausedClock = pausedNow;
-        if (late) {
-          api.logger.info("Stall check ran late; page was suspended, not stalled", {
-            sinceLastCheckMs: Math.round(sinceLastCheck)
-          });
-          resetClock();
-          seekedSinceCheck = false;
+        const { countable, stuckSeeking } = foldWatchdogGap(thresholdMs);
+        if (!countable) {
           schedule();
           return;
         }
-        if (api.getState("paused")) {
-          lastStallCheckPosition = video.currentTime;
-          seekedSinceCheck = false;
-          seekingSince = 0;
-          schedule();
-          return;
-        }
-        const isSeeking = api.getState("seeking");
-        const eligible = stallCountable && !api.getState("ended") && stallCheckable();
-        let stuckSeeking = false;
-        if (eligible && isSeeking) {
-          if (seekingSince === 0) seekingSince = Date.now();
-          stuckSeeking = Date.now() - seekingSince >= targetDuration * 1e3;
-        } else {
-          seekingSince = 0;
-        }
-        const viewerSeeking = isSeeking && !providerSeekActive;
-        if (!eligible || viewerSeeking && !stuckSeeking) {
-          resetClock(true);
-          seekedSinceCheck = false;
-          schedule();
-          return;
-        }
-        if (seekedSinceCheck) {
-          seekedSinceCheck = false;
-          if (!providerSeekActive) {
-            stalledMs = 0;
-            nudgedThisStall = false;
-          }
-        }
-        if (providerSeekActive && !isSeeking) providerSeekActive = false;
-        const positionDelta = video.currentTime - lastStallCheckPosition;
-        if (!stuckSeeking && positionDelta > 0.5) {
-          stalledMs = 0;
-          nudgedThisStall = false;
-          providerSeekActive = false;
-          lastStallCheckPosition = video.currentTime;
-          clearStallCeiling();
-          schedule();
-          return;
-        }
-        stalledMs += Math.max(0, sinceLastCheck - pausedInTick);
         const elapsed = stuckSeeking ? Date.now() - seekingSince : stalledMs;
-        const thresholdMs = targetDuration * 1e3;
         const overThreshold = fastPath ? elapsed >= thresholdMs : elapsed > thresholdMs;
         if (stuckSeeking || overThreshold) {
           api.logger.warn("Playback stall detected \u2014 no timeupdate progress", {
@@ -44553,6 +44735,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           stalledMs = 0;
           nudgedThisStall = false;
           providerSeekActive = false;
+          seekOnlyElapsedMs = 0;
           const stallError = {
             type: "network",
             details: "Playback stalled \u2014 no data received",
@@ -44580,11 +44763,13 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       }
       stallSeekedCleanup?.();
       stallSeekedCleanup = null;
+      watchdogFastPath = false;
     };
-    const emitReconnectExhausted = (elapsedMs, windowMs, stalled = false) => {
+    const emitReconnectExhausted = (elapsedMs, windowMs, stalled = false, attemptsOverride) => {
       if (reconnectExhausted) return;
       reconnectExhausted = true;
-      const attempts = reconnectAttempts;
+      pauseResumePending = false;
+      const attempts = attemptsOverride ?? reconnectAttempts;
       const trigger = reconnectTriggerError;
       api?.emit("error:reconnect-exhausted", { attempts, elapsedMs, windowMs });
       api?.setState("playbackState", "error");
@@ -44666,7 +44851,10 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       if (!api || !currentSrc) return;
       isReconnecting = true;
       const session = ++loadSession;
+      const attempt_id = ++reconnectAttemptId;
+      const superseded = () => session !== loadSession;
       reconnectAttempts++;
+      if (stallStartedAt !== 0) stallReconnectAttempts++;
       const saved_src = currentSrc;
       const was_live = api.getState("live");
       const was_native = isNative;
@@ -44681,15 +44869,19 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         errorWindowStart = 0;
         currentSrc = saved_src;
         api.setState("playbackState", "loading");
+        if (superseded()) return;
         if (was_native && loader.supportsNativeHLS()) {
           if (api.getState("paused") && (was_idle || mergedConfig.autoStartLoad === false && was_live)) {
-            releaseNativeSource(saved_src);
+            if (!releaseNativeSource(saved_src, () => !superseded())) return;
             api.setState("playbackState", "ready");
-            api.setState("buffering", false);
+            if (superseded()) return;
+            if (nativePhase !== "loading") api.setState("buffering", false);
+            if (superseded()) return;
             api.emit("error:recovered", {
               attempt: reconnectAttempts,
               elapsedMs: Date.now() - reconnectWindowStart
             });
+            if (superseded()) return;
             api.logger.info("Auto-reconnect: viewer is paused; the next play loads the source");
             cancelReconnect();
             return;
@@ -44702,29 +44894,28 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         if (was_live) {
           rejoinNativeLiveEdge();
         } else if (video && resume_position > 0) {
+          if (stallStartedAt !== 0) stallStartedPosition = resume_position;
           video.currentTime = resume_position;
         }
         applyAudioState();
         api.setState("playbackState", "ready");
+        if (superseded()) return;
         api.setState("buffering", false);
+        if (superseded()) return;
         api.emit("error:recovered", {
           attempt: reconnectAttempts,
           elapsedMs: Date.now() - reconnectWindowStart
         });
+        if (superseded()) return;
         api.logger.info("Auto-reconnect succeeded");
         cancelReconnect(true);
         const wasPaused = api.getState("paused");
         if (!wasPaused) startStallWatchdog();
         if (!wasPaused) {
-          try {
-            await video?.play();
-          } catch (e) {
-            api.logger.info("Auto-reconnect: resume refused; waiting for the viewer", {
-              reason: e?.name
-            });
-          }
+          await resumePlaybackAfterReload(session, "Auto-reconnect resume");
         } else {
           api.logger.info("Stream reconnected while paused; maintaining pause at live edge");
+          syncPaused(true);
           onPausedChanged(true);
         }
       } catch {
@@ -44732,7 +44923,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         api?.logger.warn(`Auto-reconnect attempt ${reconnectAttempts} failed`);
         scheduleReconnectAttempt();
       } finally {
-        isReconnecting = false;
+        if (attempt_id === reconnectAttemptId) isReconnecting = false;
       }
     };
     const clearPauseReleaseTimer = () => {
@@ -44746,8 +44937,10 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       const el = video;
       if (!el) return;
       const session = loadSession;
+      const arm = ++playArmId;
       const hadOwnPlay = Object.prototype.hasOwnProperty.call(el, "play");
       const prior = el.play;
+      const owned = () => api !== null && session === loadSession && el === video && arm === playArmId;
       const remove = () => {
         if (removePlayHook === remove) removePlayHook = null;
         if (el.play !== wrapper) return;
@@ -44755,31 +44948,44 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         else delete el.play;
       };
       const wrapper = function(...args) {
+        if (removePlayHook !== remove || !owned()) {
+          return prior.apply(this, args);
+        }
         remove();
-        if (session === loadSession && api) start();
+        start(owned);
+        if (!owned()) {
+          return Promise.reject(
+            new DOMException("HLS play cancelled: the source was replaced", "AbortError")
+          );
+        }
         return prior.apply(el, args);
       };
       el.play = wrapper;
       removePlayHook = remove;
     };
-    const beginNativeFetch = (src, resume, attached) => {
-      if (!api || src !== currentSrc) return;
+    const beginNativeFetch = (src, resume, owned, attached) => {
+      if (!api || !owned() || src !== currentSrc) return;
       const session = loadSession;
       const attachment = attached ?? attachNative(src, resume ? { phase: "resume", attempt: 1 } : void 0);
+      if (!owned()) return;
       if (!resume) {
         fetchNative(src, true, attachment, true).catch(() => {
         });
         return;
       }
       api.setState("playbackState", "loading");
+      if (!owned()) return;
       api.setState("buffering", true);
+      if (!owned()) return;
       fetchNative(src, false, attachment).then(
         () => {
-          if (session !== loadSession || !api) return;
+          if (!api || !owned()) return;
           applyAudioState();
           rejoinNativeLiveEdge();
           api.setState("playbackState", "ready");
+          if (!api || !owned()) return;
           api.setState("buffering", false);
+          if (!api || !owned()) return;
           if (api.getState("paused")) onPausedChanged(true);
         },
         (error) => {
@@ -44799,28 +45005,44 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         }
       );
     };
-    const releaseNativeSource = (src) => {
+    const releaseNativeSource = (src, callerOwns) => {
       const el = video;
-      if (!el || !api) return;
+      if (!el || !api) return false;
+      const arm = playArmId;
+      const owned = () => api !== null && el === video && arm === playArmId && callerOwns();
       teardownPipeline(new Error("HLS load cancelled: native source released"));
+      if (!owned()) return false;
       el.removeAttribute("src");
       el.load();
+      if (!owned()) return false;
+      if (!el.seeking && api.getState("seeking")) {
+        api.setState("seeking", false);
+        if (!owned()) return false;
+      }
       clearStallCeiling();
       stallCountable = false;
       const resume = hasPlayedContent;
       nativePhase = resume ? "released" : "deferred";
-      armPlayIntent(() => beginNativeFetch(src, resume));
+      armPlayIntent((owns) => beginNativeFetch(src, resume, owns));
+      return true;
     };
     const deferNativeLoad = (src) => {
+      const session = loadSession;
       const el = getOrCreateVideo();
       el.preload = "none";
       if (el.getAttribute("src") !== null) {
         el.removeAttribute("src");
         el.load();
+        if (session !== loadSession || !api) {
+          return Promise.reject(new Error("HLS load cancelled"));
+        }
       }
       const attachment = attachNative(src);
+      if (session !== loadSession || !api) {
+        return Promise.reject(new Error("HLS load cancelled"));
+      }
       nativePhase = "deferred";
-      armPlayIntent(() => beginNativeFetch(src, false, attachment));
+      armPlayIntent((owned) => beginNativeFetch(src, false, owned, attachment));
       return Promise.resolve();
     };
     const onPausedChanged = (paused) => {
@@ -44834,7 +45056,8 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         if (session !== loadSession || !isNative || nativePhase !== "loaded") return;
         if (!api?.getState("paused") || !api.getState("live") || !currentSrc) return;
         api.logger.info("Native live source paused; releasing it", { afterMs: releaseMs });
-        releaseNativeSource(currentSrc);
+        pauseResumePending = true;
+        releaseNativeSource(currentSrc, () => session === loadSession);
       }, releaseMs);
     };
     const plugin = {
@@ -44867,13 +45090,19 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         api.logger.info(`HLS plugin${variant.logSuffix} initialized`);
         mediaTypeClassifier = createMediaTypeClassifier(api);
         const unsubPlay = api.on("playback:play", async () => {
-          if (!video) return;
-          if (!video.paused) return;
+          const el = video;
+          if (!el) return;
+          if (!el.paused) return;
+          const session = loadSession;
+          const command = ++playCommandId;
           try {
             playbackGate.corePlayRequested = true;
-            await video.play();
+            await el.play();
           } catch (e) {
-            playbackGate.corePlayRequested = false;
+            if (command === playCommandId && playbackGate.corePlayRequested) {
+              playbackGate.corePlayRequested = false;
+            }
+            if (session !== loadSession || el !== video) return;
             const name = e?.name;
             if (name === "NotAllowedError") {
               api?.logger.info("Play blocked by the autoplay policy; waiting for the viewer");
@@ -44902,6 +45131,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         const unsubSeek = api.on("playback:seeking", ({ time }) => {
           if (!video) return;
           if (!Number.isFinite(time)) return;
+          providerSeekActive = false;
           video.currentTime = safeSeekTarget(time);
         });
         const unsubVolume = api.on("volume:change", ({ volume }) => {
@@ -44988,6 +45218,14 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         const unsubLive = api.subscribeToState((event) => {
           if (event.key === "live") {
             isLiveClassified = true;
+            if (isNative && stallWatchdogTimer) {
+              if (event.value === true && !watchdogFastPath || event.value === false && watchdogFastPath) {
+                const { thresholdMs } = getWatchdogThreshold();
+                foldWatchdogGap(thresholdMs);
+                stopStallWatchdog();
+                startStallWatchdog(true);
+              }
+            }
           }
         });
         api.onDestroy(() => {
@@ -45055,18 +45293,13 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         playbackGate.corePauseRequested = false;
         applyPoster();
         api.setState("playbackState", "loading");
+        if (session !== loadSession || !api) throw new Error("HLS load cancelled");
         api.setState("buffering", true);
-        let load;
-        if (api.getState("airplayActive") && loader.supportsNativeHLS()) {
-          api.logger.info("Using native HLS (AirPlay active)");
-          load = mergedConfig.autoStartLoad === false ? deferNativeLoad(src) : loadNative(src, true);
-        } else if (loader.isHlsJsSupported()) {
-          api.logger.info(`Using ${variant.engineLabel} for HLS playback`);
-          load = loadWithHlsJs(src);
-        } else if (loader.supportsNativeHLS()) {
-          api.logger.info("Using native HLS playback (hls.js not supported)");
-          load = mergedConfig.autoStartLoad === false ? deferNativeLoad(src) : loadNative(src, true);
-        } else {
+        if (session !== loadSession || !api) throw new Error("HLS load cancelled");
+        const useAirPlayNative = Boolean(api.getState("airplayActive")) && loader.supportsNativeHLS();
+        const useHlsJs = !useAirPlayNative && loader.isHlsJsSupported();
+        const useNativeFallback = !useAirPlayNative && !useHlsJs && loader.supportsNativeHLS();
+        if (!useAirPlayNative && !useHlsJs && !useNativeFallback) {
           const probes = loader.describeSupport();
           const message = `HLS playback not supported in this browser (${summarizeSupport(probes)})`;
           api.setState("playbackState", "error");
@@ -45080,10 +45313,24 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           });
           throw new Error(message);
         }
-        const owner = await awaitUserLoad(session, load);
+        const { ticket, promise } = beginUserLoad(session);
+        let load;
+        if (useAirPlayNative) {
+          api.logger.info("Using native HLS (AirPlay active)");
+          load = mergedConfig.autoStartLoad === false ? deferNativeLoad(src) : loadNative(src, true);
+        } else if (useHlsJs) {
+          api.logger.info(`Using ${variant.engineLabel} for HLS playback`);
+          load = loadWithHlsJs(src);
+        } else {
+          api.logger.info("Using native HLS playback (hls.js not supported)");
+          load = mergedConfig.autoStartLoad === false ? deferNativeLoad(src) : loadNative(src, true);
+        }
+        trackUserLoad(ticket, session, load);
+        const owner = await promise;
         if (owner === null || owner !== loadSession || !api) return;
         applyAudioState();
         api.setState("playbackState", "ready");
+        if (owner !== loadSession || !api) return;
         api.setState("buffering", false);
       },
       getCurrentLevel() {
@@ -45188,7 +45435,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           takes_over,
           takes_over ? void 0 : { phase: "switch", attempt: 1 }
         );
-        takeOverUserLoad(session, load);
+        if (session === loadSession) takeOverUserLoad(session, load);
         await load;
         if (session !== loadSession) return;
         if (!deferred && video && currentTime > 0) {
@@ -45196,11 +45443,9 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         }
         if (!deferred && api?.getState("paused")) onPausedChanged(true);
         if (wasPlaying && video) {
-          try {
-            await video.play();
-          } catch (e) {
-            api?.logger.info("Could not auto-resume after switch", { reason: e?.name });
-          }
+          stallCountable = true;
+          startStallWatchdog();
+          await resumePlaybackAfterReload(session, "Switch to native resume");
         }
         api?.logger.info("Switched to native HLS");
       },
@@ -45238,18 +45483,16 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         currentSrc = savedSrc;
         lastKnownTargetLatency = savedTargetLatency;
         const load = loadWithHlsJs(savedSrc);
-        takeOverUserLoad(session, load);
+        if (session === loadSession) takeOverUserLoad(session, load);
         await load;
         if (session !== loadSession) return;
         if (video && currentTime > 0) {
           video.currentTime = currentTime;
         }
         if (wasPlaying && video) {
-          try {
-            await video.play();
-          } catch (e) {
-            api?.logger.info("Could not auto-resume after switch", { reason: e?.name });
-          }
+          stallCountable = true;
+          startStallWatchdog();
+          await resumePlaybackAfterReload(session, "Switch to hls.js resume");
         }
         api?.logger.info("Switched to hls.js");
       },
@@ -45319,7 +45562,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           retryCount: (networkRetryCount || 0) + (mediaRetryCount || 0),
           networkRetryCount: networkRetryCount || 0,
           mediaRetryCount: mediaRetryCount || 0,
-          reconnectAttempts: reconnectAttempts || 0,
+          reconnectAttempts: Math.max(reconnectAttempts || 0, stallReconnectAttempts || 0),
           isReconnecting: Boolean(isReconnecting),
           readyState: currentVideo ? currentVideo.readyState : null,
           networkState: currentVideo ? currentVideo.networkState : null,
@@ -48817,6 +49060,9 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
     volumeMuted: `<svg viewBox="0 0 24 24"><path d="${SHARED_ICON_PATHS.volumeMuted}"/></svg>`,
     music: `<svg viewBox="0 0 24 24"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>`
   };
+  function sourceKey(src) {
+    return src.split(/[?#]/, 1)[0];
+  }
   function createAudioUIPlugin(config) {
     const mergedConfig = { ...DEFAULT_CONFIG4, ...config };
     const theme = { ...DEFAULT_THEME, ...mergedConfig.theme };
@@ -48826,6 +49072,9 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
     let styleElement = null;
     let layout = mergedConfig.layout;
     let isVisible = true;
+    let currentArtist = "";
+    let currentSourceKey = null;
+    let pendingTrack = null;
     let animationFrameId = null;
     let lastKnownTime = 0;
     let lastUpdateTimestamp = 0;
@@ -49086,6 +49335,27 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       artworkImg.toggleAttribute("hidden", !url);
       artworkPlaceholder?.toggleAttribute("hidden", Boolean(url));
     };
+    const onSourceChange = (source) => {
+      const src = source?.src;
+      if (!src) {
+        currentArtist = "";
+        currentSourceKey = null;
+        return;
+      }
+      const key = sourceKey(src);
+      if (pendingTrack && pendingTrack.src !== null && sourceKey(pendingTrack.src) === key) {
+        currentArtist = pendingTrack.artist;
+        currentSourceKey = key;
+        pendingTrack = null;
+      } else if (pendingTrack && pendingTrack.src === null && key !== currentSourceKey) {
+        currentArtist = pendingTrack.artist;
+        currentSourceKey = key;
+        pendingTrack = null;
+      } else if (key !== currentSourceKey) {
+        currentArtist = "";
+        currentSourceKey = key;
+      }
+    };
     const updateUI = () => {
       if (!api || !container) return;
       const playing = api.getState("playing");
@@ -49123,18 +49393,26 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         progressBar.setAttribute("aria-valuenow", String(Math.floor(currentTime)));
         progressBar.setAttribute("aria-valuetext", formatTime(currentTime));
       }
-      const title = api.getState("title");
-      if (titleEl && title) {
-        titleEl.textContent = title;
-        if (layout === "mini") {
-          const wrapper = titleEl.parentElement;
-          if (wrapper && titleEl.scrollWidth > wrapper.clientWidth) {
-            titleEl.textContent = `${title}     -     ${title}     -     `;
-            titleEl.classList.add("scrolling");
-          } else {
-            titleEl.classList.remove("scrolling");
+      const title = api.getState("title") || "";
+      if (titleEl) {
+        if (title) {
+          titleEl.textContent = title;
+          if (layout === "mini") {
+            const wrapper = titleEl.parentElement;
+            if (wrapper && titleEl.scrollWidth > wrapper.clientWidth) {
+              titleEl.textContent = `${title}     -     ${title}     -     `;
+              titleEl.classList.add("scrolling");
+            } else {
+              titleEl.classList.remove("scrolling");
+            }
           }
+        } else {
+          titleEl.textContent = "-";
+          titleEl.classList.remove("scrolling");
         }
+      }
+      if (artistEl) {
+        artistEl.textContent = currentArtist || "-";
       }
       renderArtwork();
       const volume = api.getState("volume") || 1;
@@ -49185,18 +49463,30 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       async init(pluginApi) {
         api = pluginApi;
         api.logger.info("Audio UI plugin initialized");
+        const existingSource = api.getState("source");
+        if (existingSource?.src) {
+          currentSourceKey = sourceKey(existingSource.src);
+        }
         createUI();
-        const unsubState = api.subscribeToState(() => {
+        const unsubState = api.subscribeToState((event) => {
+          if (event.key === "source") {
+            onSourceChange(event.value);
+          }
           updateUI();
         });
         const unsubTime = api.on("playback:timeupdate", () => {
           updateUI();
         });
         const unsubPlaylist = api.on("playlist:change", (payload) => {
-          if (payload?.track) {
-            if (titleEl) titleEl.textContent = payload.track.title || "-";
-            if (artistEl) artistEl.textContent = payload.track.artist || "-";
+          const track = payload?.track;
+          if (!track) {
+            pendingTrack = null;
+            return;
           }
+          pendingTrack = {
+            src: typeof track.src === "string" && track.src.length > 0 ? track.src : null,
+            artist: typeof track.artist === "string" ? track.artist : ""
+          };
         });
         const unsubShuffle = api.on("playlist:shuffle", () => {
           updateUI();
@@ -49225,6 +49515,21 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         container = null;
         styleElement = null;
         api = null;
+        currentArtist = "";
+        currentSourceKey = null;
+        pendingTrack = null;
+        artworkImg = null;
+        artworkPlaceholder = null;
+        titleEl = null;
+        artistEl = null;
+        progressFill = null;
+        currentTimeEl = null;
+        durationEl = null;
+        playPauseBtn = null;
+        shuffleBtn = null;
+        repeatBtn = null;
+        volumeBtn = null;
+        volumeFill = null;
       },
       getElement() {
         return container;
@@ -51046,23 +51351,16 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
   }
   var memoryStyles = /* @__PURE__ */ new Map();
   var knownRaw = /* @__PURE__ */ new Map();
-  function readStoredStyle(key) {
-    const held = memoryStyles.get(key);
-    let raw;
-    try {
-      raw = localStorage.getItem(key);
-    } catch {
-      if (held === void 0 || held === null) return {};
-      return { ...held };
+  var pendingEdits = /* @__PURE__ */ new Map();
+  function applyStylePatch(style, patch) {
+    const next = { ...style };
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === null) delete next[key];
+      else next[key] = value;
     }
-    if (held !== void 0) {
-      const unchanged = !knownRaw.has(key) || knownRaw.get(key) === raw;
-      knownRaw.set(key, raw);
-      if (unchanged) return held === null ? {} : { ...held };
-      memoryStyles.delete(key);
-    } else {
-      knownRaw.set(key, raw);
-    }
+    return next;
+  }
+  function parseStoredStyle(raw) {
     if (raw === null) return {};
     try {
       const parsed = JSON.parse(raw);
@@ -51074,7 +51372,51 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       return {};
     }
   }
+  function reconcileStoredStyle(key, raw) {
+    if (knownRaw.has(key) && knownRaw.get(key) !== raw) memoryStyles.delete(key);
+    knownRaw.set(key, raw);
+    const held = memoryStyles.get(key);
+    const base = held === void 0 ? parseStoredStyle(raw) : { ...held };
+    const edits = pendingEdits.get(key);
+    if (!edits) return base;
+    pendingEdits.delete(key);
+    const result = edits.reduce(applyStylePatch, base);
+    memoryStyles.set(key, result);
+    return { ...result };
+  }
+  function readStoredStyle(key) {
+    let raw;
+    try {
+      raw = localStorage.getItem(key);
+    } catch {
+      const held = memoryStyles.get(key);
+      const base = held === void 0 ? parseStoredStyle(knownRaw.get(key) ?? null) : { ...held };
+      return (pendingEdits.get(key) ?? []).reduce(applyStylePatch, base);
+    }
+    return reconcileStoredStyle(key, raw);
+  }
+  function editStoredStyle(key, patch) {
+    let raw;
+    try {
+      raw = localStorage.getItem(key);
+    } catch {
+      pendingEdits.set(key, [...pendingEdits.get(key) ?? [], { ...patch }]);
+      return;
+    }
+    const merged = applyStylePatch(reconcileStoredStyle(key, raw), patch);
+    const empty = Object.keys(merged).length === 0;
+    try {
+      const next = empty ? null : JSON.stringify({ v: STORAGE_VERSION, style: merged });
+      if (next === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, next);
+      knownRaw.set(key, next);
+      memoryStyles.delete(key);
+    } catch {
+      memoryStyles.set(key, empty ? null : merged);
+    }
+  }
   function writeStoredStyle(key, style) {
+    pendingEdits.delete(key);
     try {
       if (style === null) {
         localStorage.removeItem(key);
@@ -51119,17 +51461,50 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
   var HLS_SUBTITLE_TRACKS_UPDATED = "hlsSubtitleTracksUpdated";
   var HLS_SUBTITLE_TRACK_SWITCH = "hlsSubtitleTrackSwitch";
   var HLS_INSTANCE_RETRY_MS = 500;
+  var HAVE_METADATA2 = 1;
+  function captionTracks(video) {
+    const tracks = [];
+    for (let i = 0; i < video.textTracks.length; i++) {
+      const track = video.textTracks[i];
+      if (track.kind !== "subtitles" && track.kind !== "captions") continue;
+      tracks.push({ track, id: `track-${i}` });
+    }
+    return tracks;
+  }
+  function showingTracks(video) {
+    return captionTracks(video).map(({ track }) => track).filter((track) => track.mode === "showing");
+  }
+  function resourceOf(video) {
+    return video.getAttribute("src") || video.currentSrc || "";
+  }
+  function isSettled(video) {
+    return resourceOf(video) !== "" && video.readyState >= HAVE_METADATA2;
+  }
   function createCaptionsPlugin(config = {}) {
     let api = null;
     let video = null;
-    let addedTrackElements = [];
-    let defaultTrackElement = null;
+    let externalTracks = [];
     let hlsSubtitleHandler = null;
     let hlsSubtitleSwitchHandler = null;
-    let observedTextTracks = null;
+    let stopObserving = null;
     let hlsRetryTimer = null;
     let hlsRetryUsed = false;
     let hasAutoSelected = false;
+    let loadedSrc = null;
+    let loadedVideo = null;
+    let attachedList = null;
+    let attachedResource = "";
+    let choice = null;
+    let baseline = null;
+    let awaitingLoad = false;
+    let knownTracks = /* @__PURE__ */ new WeakSet();
+    let lateTracks = /* @__PURE__ */ new WeakSet();
+    let shownTracks = /* @__PURE__ */ new WeakSet();
+    let reconcilingResume = false;
+    let writingModes = 0;
+    let choiceVersion = 0;
+    let attachmentVersion = 0;
+    let publishVersion = 0;
     const extractFromHLS = config.extractFromHLS !== false;
     const autoSelect = config.autoSelect ?? false;
     const defaultLanguage = config.defaultLanguage ?? "en";
@@ -51138,6 +51513,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
     const styleStorageKey = typeof config.styleStorageKey === "string" && config.styleStorageKey ? config.styleStorageKey : DEFAULT_STYLE_STORAGE_KEY;
     const { style: configStyle, rejected: rejectedConfigKeys } = sanitizeCaptionStyle(config.style);
     let viewerStyle = {};
+    let earlyStyleChanges = [];
     let styleEl = null;
     let scopedContainer = null;
     let scopeId = "";
@@ -51166,23 +51542,23 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       scopedContainer?.removeAttribute(SCOPE_ATTRIBUTE);
       scopedContainer = null;
     };
-    const persistViewerStyle = () => {
-      if (!persistStyle) return;
-      writeStoredStyle(styleStorageKey, Object.keys(viewerStyle).length > 0 ? viewerStyle : null);
-    };
     const getVideo3 = () => {
       if (video) return video;
       video = api?.container.querySelector("video") ?? null;
       return video;
     };
     const cleanupTracks = () => {
-      for (const trackEl of addedTrackElements) {
-        trackEl.parentNode?.removeChild(trackEl);
+      for (const { element } of externalTracks) {
+        element.parentNode?.removeChild(element);
       }
-      addedTrackElements = [];
-      defaultTrackElement = null;
-      api?.setState("textTracks", []);
-      api?.setState("currentTextTrack", null);
+      externalTracks = [];
+      publishTracks([], null);
+    };
+    const publishTracks = (tracks, current) => {
+      const publication = ++publishVersion;
+      api?.setState("textTracks", tracks);
+      if (publication !== publishVersion) return;
+      api?.setState("currentTextTrack", current);
     };
     const addTrackElement = (source) => {
       const videoEl = getVideo3();
@@ -51194,7 +51570,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       trackEl.src = source.src;
       trackEl.default = false;
       videoEl.appendChild(trackEl);
-      addedTrackElements.push(trackEl);
+      externalTracks.push({ source, element: trackEl });
       if (trackEl.track) {
         trackEl.track.mode = "disabled";
       }
@@ -51205,12 +51581,10 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       if (!videoEl) return;
       const tracks = [];
       let currentTrack = null;
-      for (let i = 0; i < videoEl.textTracks.length; i++) {
-        const track = videoEl.textTracks[i];
-        if (track.kind !== "subtitles" && track.kind !== "captions") continue;
+      for (const { track, id } of captionTracks(videoEl)) {
         const scarlettTrack = {
-          id: `track-${i}`,
-          label: track.label || `Track ${i + 1}`,
+          id,
+          label: track.label || `Track ${Number(id.slice("track-".length)) + 1}`,
           language: track.language || "",
           kind: track.kind,
           active: track.mode === "showing"
@@ -51220,29 +51594,164 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           currentTrack = scarlettTrack;
         }
       }
-      api?.setState("textTracks", tracks);
-      api?.setState("currentTextTrack", currentTrack);
+      publishTracks(tracks, currentTrack);
+    };
+    const setChoice = (next) => {
+      choice = next;
+      choiceVersion++;
+    };
+    const forgetChoice = () => {
+      choice = null;
+      choiceVersion++;
+      hasAutoSelected = false;
+      baseline = null;
+      awaitingLoad = false;
+      knownTracks = /* @__PURE__ */ new WeakSet();
+      lateTracks = /* @__PURE__ */ new WeakSet();
+      shownTracks = /* @__PURE__ */ new WeakSet();
+      reconcilingResume = false;
+      attachedList = null;
+      attachedResource = "";
+    };
+    const targetFor = (track) => {
+      const own = externalTracks.find((entry) => entry.element.track === track);
+      return own ? { kind: "source", source: own.source } : { kind: "track", track };
+    };
+    const trackFor = (target) => {
+      const videoEl = getVideo3();
+      if (!videoEl || target.kind === "off") return null;
+      const wanted = target.kind === "track" ? target.track : externalTracks.find((entry) => entry.source === target.source)?.element.track;
+      return captionTracks(videoEl).find(({ track }) => track === wanted)?.track ?? null;
+    };
+    const isApplicable = (target) => target.kind === "off" || trackFor(target) !== null;
+    const matchesAttachment = (videoEl) => videoEl === loadedVideo && (attachedList === null || videoEl.textTracks === attachedList) && (attachedResource === "" || resourceOf(videoEl) === attachedResource);
+    const isEligibleSettled = (videoEl) => {
+      if (awaitingLoad || !isSettled(videoEl) || !matchesAttachment(videoEl) || !baseline) {
+        return false;
+      }
+      if (baseline.list !== videoEl.textTracks || baseline.resource !== resourceOf(videoEl)) {
+        return false;
+      }
+      const listed = captionTracks(videoEl).map(({ track }) => track);
+      return baseline.showing.every((track) => listed.includes(track));
+    };
+    const hasBindingIntent = () => reconcilingResume && choice !== null && (choice.owner === "viewer" || choice.target.kind === "off") && isApplicable(choice.target);
+    const writeModes = (wanted) => {
+      const videoEl = getVideo3();
+      if (!videoEl) return false;
+      const canSampleSettled = isEligibleSettled(videoEl);
+      const version2 = choiceVersion;
+      const attachment = attachmentVersion;
+      writingModes++;
+      try {
+        for (const { track } of captionTracks(videoEl)) {
+          if (track === wanted) {
+            shownTracks.add(track);
+            track.mode = "showing";
+          } else {
+            if (canSampleSettled && track.mode === "showing") {
+              shownTracks.add(track);
+            }
+            track.mode = "disabled";
+          }
+          if (version2 !== choiceVersion || attachment !== attachmentVersion) return false;
+        }
+      } finally {
+        writingModes--;
+      }
+      return true;
+    };
+    const disableTracks = (tracksToDisable) => {
+      const version2 = choiceVersion;
+      const attachment = attachmentVersion;
+      writingModes++;
+      try {
+        for (const track of tracksToDisable) {
+          track.mode = "disabled";
+          if (version2 !== choiceVersion || attachment !== attachmentVersion) return false;
+        }
+      } finally {
+        writingModes--;
+      }
+      return true;
+    };
+    const resetBaseline = () => {
+      baseline = null;
+      awaitingLoad = true;
+    };
+    const refreshBaseline = () => {
+      const videoEl = getVideo3();
+      if (!videoEl) {
+        baseline = null;
+        return;
+      }
+      if (!matchesAttachment(videoEl)) {
+        resetBaseline();
+        return;
+      }
+      baseline = !awaitingLoad && isSettled(videoEl) ? { list: videoEl.textTracks, resource: resourceOf(videoEl), showing: showingTracks(videoEl) } : null;
+    };
+    const adoptBrowserChoice = (before, qualifying) => {
+      const picked = qualifying.find((track) => !before.showing.includes(track)) ?? (qualifying.length < before.showing.length ? qualifying[0] : void 0);
+      if (picked) {
+        setChoice({ owner: "browser", target: targetFor(picked) });
+        hasAutoSelected = true;
+      } else if (qualifying.length === 0 && before.showing.length > 0) {
+        setChoice({ owner: "browser", target: { kind: "off" } });
+        hasAutoSelected = true;
+      }
+      refreshBaseline();
+    };
+    const noteLateTracks = (videoEl) => {
+      for (const { track } of captionTracks(videoEl)) {
+        if (knownTracks.has(track)) continue;
+        knownTracks.add(track);
+        const isConfigured = externalTracks.some((entry) => entry.element.track === track);
+        if (!isConfigured && (awaitingLoad || reconcilingResume)) {
+          lateTracks.add(track);
+        }
+      }
+    };
+    const restoreChoice = () => {
+      const videoEl = getVideo3();
+      if (!videoEl) return;
+      noteLateTracks(videoEl);
+      if (!choice) return;
+      const wanted = trackFor(choice.target);
+      if (choice.owner !== "viewer" && choice.target.kind !== "off") {
+        const other = showingTracks(videoEl).find((track) => track !== wanted);
+        if (other) {
+          setChoice({ owner: "browser", target: targetFor(other) });
+          return;
+        }
+        if (!wanted && choice.owner === "default") {
+          choice = null;
+          choiceVersion++;
+          hasAutoSelected = false;
+          return;
+        }
+      }
+      if (isApplicable(choice.target)) writeModes(wanted);
     };
     const selectTrack = (trackId) => {
       const videoEl = getVideo3();
       if (!videoEl) return;
-      hasAutoSelected = true;
-      for (let i = 0; i < videoEl.textTracks.length; i++) {
-        const track = videoEl.textTracks[i];
-        if (track.kind !== "subtitles" && track.kind !== "captions") continue;
-        const id = `track-${i}`;
-        if (trackId && id === trackId) {
-          track.mode = "showing";
-        } else {
-          track.mode = "disabled";
-        }
+      if (!matchesAttachment(videoEl) || baseline !== null && (baseline.list !== videoEl.textTracks || baseline.resource !== resourceOf(videoEl))) {
+        resetBaseline();
       }
+      hasAutoSelected = true;
+      const picked = trackId ? captionTracks(videoEl).find(({ id }) => id === trackId)?.track : void 0;
+      if (!trackId || picked) {
+        setChoice({ owner: "viewer", target: picked ? targetFor(picked) : { kind: "off" } });
+      }
+      if (!writeModes(picked ?? null)) return;
+      refreshBaseline();
       syncTracksToState();
     };
     const markedTrack = (tracks) => {
       if (!defaultSource) return void 0;
       const videoEl = getVideo3();
-      const textTrack = defaultTrackElement?.track;
+      const textTrack = externalTracks.find((entry) => entry.source === defaultSource)?.element.track;
       if (videoEl && textTrack) {
         for (let i = 0; i < videoEl.textTracks.length; i++) {
           if (videoEl.textTracks[i] !== textTrack) continue;
@@ -51256,45 +51765,111 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
     };
     const maybeAutoSelect = () => {
       if (!autoSelect && !defaultSource || hasAutoSelected) return;
+      const videoEl = getVideo3();
+      if (!videoEl) return;
+      if (!matchesAttachment(videoEl)) {
+        resetBaseline();
+        return;
+      }
       if (api?.getState("currentTextTrack")) {
         hasAutoSelected = true;
+        const shown = showingTracks(videoEl)[0];
+        if (shown && !choice) setChoice({ owner: "browser", target: targetFor(shown) });
         return;
       }
       const tracks = api?.getState("textTracks") || [];
       const marked = markedTrack(tracks);
       const match = marked ?? (autoSelect ? tracks.find((t) => t.language === defaultLanguage) : void 0);
       if (!match) return;
-      selectTrack(match.id);
+      hasAutoSelected = true;
+      const selected = captionTracks(videoEl).find(({ id }) => id === match.id)?.track;
+      if (!selected) return;
+      setChoice({ owner: "default", target: targetFor(selected) });
+      if (!writeModes(selected)) return;
+      refreshBaseline();
+      syncTracksToState();
       api?.logger.debug("Selected caption track on load", {
         language: match.language,
         id: match.id,
         reason: marked ? "source default" : "defaultLanguage"
       });
     };
-    const handleTextTracksChanged = () => {
+    const handleTextTracksChanged = (isChange) => {
+      const videoEl = getVideo3();
+      if (!videoEl || writingModes > 0) return;
+      if (!matchesAttachment(videoEl) || baseline !== null && (baseline.list !== videoEl.textTracks || baseline.resource !== resourceOf(videoEl) || !isSettled(videoEl))) {
+        resetBaseline();
+      }
+      noteLateTracks(videoEl);
+      const binding = hasBindingIntent();
+      const wanted = binding && choice ? trackFor(choice.target) : null;
+      if (!isEligibleSettled(videoEl)) {
+        if (binding && showingTracks(videoEl).some((track) => lateTracks.has(track) && track !== wanted)) {
+          if (!writeModes(wanted)) return;
+        }
+        refreshBaseline();
+      } else if (baseline) {
+        const before = baseline;
+        const showing = showingTracks(videoEl);
+        const unwanted = binding ? showing.filter(
+          (track) => lateTracks.has(track) && !shownTracks.has(track) && track !== wanted
+        ) : [];
+        const qualifying = showing.filter((track) => !unwanted.includes(track));
+        for (const track of showing) shownTracks.add(track);
+        if (unwanted.length > 0 && qualifying.length === 0) {
+          if (!writeModes(wanted)) return;
+          refreshBaseline();
+        } else if (unwanted.length > 0) {
+          if (!disableTracks(unwanted)) return;
+          if (isChange) adoptBrowserChoice(before, qualifying);
+        } else if (isChange) {
+          adoptBrowserChoice(before, qualifying);
+        }
+      }
+      const attachment = attachmentVersion;
       syncTracksToState();
-      maybeAutoSelect();
+      if (attachment === attachmentVersion) maybeAutoSelect();
     };
     const observeTextTracks = () => {
-      const videoEl = getVideo3();
-      if (!videoEl || observedTextTracks === videoEl.textTracks) return;
       unobserveTextTracks();
-      const list = videoEl.textTracks;
-      if (typeof list?.addEventListener !== "function") return;
-      observedTextTracks = list;
-      observedTextTracks.addEventListener("addtrack", handleTextTracksChanged);
-      observedTextTracks.addEventListener("removetrack", handleTextTracksChanged);
-      observedTextTracks.addEventListener("change", handleTextTracksChanged);
+      const videoEl = getVideo3();
+      if (!videoEl) return;
+      const attachment = attachmentVersion;
+      const isCurrent = () => attachment === attachmentVersion;
+      const onListEvent = () => {
+        if (isCurrent()) handleTextTracksChanged(false);
+      };
+      const onChange = () => {
+        if (isCurrent()) handleTextTracksChanged(true);
+      };
+      const onEmptied = () => {
+        if (isCurrent()) resetBaseline();
+      };
+      const onMetadata = () => {
+        if (!isCurrent()) return;
+        if (!matchesAttachment(videoEl)) {
+          resetBaseline();
+          return;
+        }
+        if (!baseline && !awaitingLoad) refreshBaseline();
+      };
+      videoEl.addEventListener("emptied", onEmptied);
+      videoEl.addEventListener("loadedmetadata", onMetadata);
+      const list = typeof videoEl.textTracks?.addEventListener === "function" ? videoEl.textTracks : null;
+      list?.addEventListener("addtrack", onListEvent);
+      list?.addEventListener("removetrack", onListEvent);
+      list?.addEventListener("change", onChange);
+      stopObserving = () => {
+        videoEl.removeEventListener("emptied", onEmptied);
+        videoEl.removeEventListener("loadedmetadata", onMetadata);
+        list?.removeEventListener?.("addtrack", onListEvent);
+        list?.removeEventListener?.("removetrack", onListEvent);
+        list?.removeEventListener?.("change", onChange);
+      };
     };
     const unobserveTextTracks = () => {
-      if (typeof observedTextTracks?.removeEventListener !== "function") {
-        observedTextTracks = null;
-        return;
-      }
-      observedTextTracks.removeEventListener("addtrack", handleTextTracksChanged);
-      observedTextTracks.removeEventListener("removetrack", handleTextTracksChanged);
-      observedTextTracks.removeEventListener("change", handleTextTracksChanged);
-      observedTextTracks = null;
+      stopObserving?.();
+      stopObserving = null;
     };
     const extractHlsSubtitles = () => {
       if (!extractFromHLS || !api) return;
@@ -51329,29 +51904,104 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       const hlsPlugin = api.getPlugin("hls-provider");
       if (!hlsPlugin || hlsPlugin.isNativeHLS()) return;
       const hlsInstance = hlsPlugin.getHlsInstance();
+      const attachment = attachmentVersion;
+      const isCurrent = () => attachment === attachmentVersion;
       if (!hlsInstance) {
         if (!hlsRetryUsed) {
           hlsRetryUsed = true;
           hlsRetryTimer = setTimeout(() => {
             hlsRetryTimer = null;
-            syncFromHls();
+            if (isCurrent()) syncFromHls();
           }, HLS_INSTANCE_RETRY_MS);
         }
         return;
       }
       unsubscribeFromHls();
-      hlsSubtitleHandler = () => extractHlsSubtitles();
+      hlsSubtitleHandler = () => {
+        if (isCurrent()) extractHlsSubtitles();
+      };
       hlsInstance.on(HLS_SUBTITLE_TRACKS_UPDATED, hlsSubtitleHandler);
-      hlsSubtitleSwitchHandler = () => syncTracksToState();
+      hlsSubtitleSwitchHandler = () => {
+        if (isCurrent()) syncTracksToState();
+      };
       hlsInstance.on(HLS_SUBTITLE_TRACK_SWITCH, hlsSubtitleSwitchHandler);
       extractHlsSubtitles();
     };
     const initSources = () => {
       if (!config.sources?.length) return;
       for (const source of config.sources) {
-        const trackEl = addTrackElement(source);
-        if (source === defaultSource) defaultTrackElement = trackEl;
+        addTrackElement(source);
       }
+    };
+    const repairSources = () => {
+      const videoEl = getVideo3();
+      for (const source of config.sources ?? []) {
+        const entry = externalTracks.find((candidate) => candidate.source === source);
+        if (entry?.element.parentNode === videoEl && entry.element.getAttribute("src") === source.src) {
+          continue;
+        }
+        entry?.element.remove();
+        externalTracks = externalTracks.filter((candidate) => candidate !== entry);
+        addTrackElement(source);
+      }
+      if (videoEl) {
+        for (const { track } of captionTracks(videoEl)) {
+          if (externalTracks.some((entry) => entry.element.track === track)) {
+            knownTracks.add(track);
+            lateTracks.delete(track);
+          }
+        }
+      }
+    };
+    const handleMediaLoaded = (payload) => {
+      const previousVideo = loadedVideo;
+      video = null;
+      const videoEl = getVideo3();
+      const resumed = payload?.reason === "native-pause-resume" && videoEl !== null && videoEl === previousVideo && payload.src === loadedSrc;
+      loadedSrc = payload?.src ?? null;
+      loadedVideo = videoEl;
+      const attachment = ++attachmentVersion;
+      const isStale = () => attachment !== attachmentVersion;
+      hlsRetryUsed = false;
+      unsubscribeFromHls();
+      unobserveTextTracks();
+      if (resumed) {
+        repairSources();
+        attachedList = videoEl.textTracks;
+        attachedResource = resourceOf(videoEl);
+        baseline = null;
+        awaitingLoad = false;
+        reconcilingResume = true;
+      } else {
+        forgetChoice();
+        cleanupTracks();
+        if (isStale()) return;
+        initSources();
+        attachedList = videoEl?.textTracks ?? null;
+        attachedResource = videoEl ? resourceOf(videoEl) : "";
+      }
+      observeTextTracks();
+      if (resumed) {
+        restoreChoice();
+        if (isStale()) return;
+      } else if (videoEl) {
+        for (const { track } of captionTracks(videoEl)) knownTracks.add(track);
+      }
+      refreshBaseline();
+      syncTracksToState();
+      if (isStale()) return;
+      maybeAutoSelect();
+      if (isStale()) return;
+      syncFromHls();
+    };
+    const detach = () => {
+      attachmentVersion++;
+      loadedSrc = null;
+      loadedVideo = null;
+      forgetChoice();
+      unsubscribeFromHls();
+      unobserveTextTracks();
+      cleanupTracks();
     };
     return {
       id: "captions",
@@ -51371,47 +52021,34 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           api.logger.warn("Ignoring invalid caption style config", { rejected: rejectedConfigKeys });
         }
         if (persistStyle) {
-          viewerStyle = { ...readStoredStyle(styleStorageKey), ...viewerStyle };
+          viewerStyle = (earlyStyleChanges ?? []).reduce(
+            (style, change) => change === null ? {} : applyStylePatch(style, change),
+            readStoredStyle(styleStorageKey)
+          );
         }
+        earlyStyleChanges = null;
         api.defineState("captionStyle", effectiveStyle());
         applyStyle();
         const unsubTrackText = api.on("track:text", ({ trackId }) => {
           selectTrack(trackId);
         });
-        const unsubLoaded = api.on("media:loaded", () => {
-          video = null;
-          hasAutoSelected = false;
-          hlsRetryUsed = false;
-          cleanupTracks();
-          initSources();
-          observeTextTracks();
-          syncTracksToState();
-          maybeAutoSelect();
-          syncFromHls();
-        });
+        const unsubLoaded = api.on("media:loaded", handleMediaLoaded);
         const unsubLoadRequest = api.on("media:load-request", () => {
           video = null;
-          hasAutoSelected = false;
           hlsRetryUsed = false;
-          unsubscribeFromHls();
-          unobserveTextTracks();
-          cleanupTracks();
+          detach();
         });
         api.onDestroy(() => {
           unsubTrackText();
           unsubLoaded();
           unsubLoadRequest();
-          unsubscribeFromHls();
-          unobserveTextTracks();
-          cleanupTracks();
+          detach();
           removeStyle();
         });
       },
       destroy() {
         api?.logger.debug("Captions plugin destroyed");
-        unsubscribeFromHls();
-        unobserveTextTracks();
-        cleanupTracks();
+        detach();
         removeStyle();
         video = null;
         api = null;
@@ -51424,11 +52061,11 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       },
       setCaptionStyle(patch) {
         if (typeof patch !== "object" || patch === null) return;
-        const next = { ...viewerStyle };
+        const deletes = {};
         const values = {};
         for (const [key, value] of Object.entries(patch)) {
           if (value === null && isCaptionStyleKey(key)) {
-            delete next[key];
+            deletes[key] = null;
           } else {
             values[key] = value;
           }
@@ -51437,13 +52074,18 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         if (rejected.length > 0) {
           api?.logger.warn("Ignoring invalid caption style values", { rejected });
         }
-        viewerStyle = { ...next, ...style };
-        persistViewerStyle();
+        const edit = { ...deletes, ...style };
+        if (Object.keys(edit).length > 0) {
+          viewerStyle = applyStylePatch(viewerStyle, edit);
+          earlyStyleChanges?.push(edit);
+          if (persistStyle) editStoredStyle(styleStorageKey, edit);
+        }
         applyStyle();
       },
       resetCaptionStyle() {
         viewerStyle = {};
-        persistViewerStyle();
+        earlyStyleChanges?.push(null);
+        if (persistStyle) writeStoredStyle(styleStorageKey, null);
         applyStyle();
       }
     };
@@ -55594,35 +56236,231 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
   }
 
   // packages/plugins/analytics/src/transport.ts
-  function createTransport(config, logger2, isOptedOut) {
+  var TOKEN_BURST = 15;
+  var TOKEN_REFILL_MS = 500;
+  var QUEUE_MAX = 50;
+  var CIRCUIT_FAILURE_THRESHOLD = 5;
+  var CIRCUIT_OPEN_MS = 3e5;
+  var BACKOFF_MAX_BASE = 3e4;
+  var RETRY_AFTER_MIN = 1e3;
+  var RETRY_AFTER_MAX = 3e5;
+  var MAX_BATCH_BYTES = 6e4;
+  function createTransport(config, logger2, isOptedOut, runtime) {
+    const now2 = runtime?.now ?? (() => Date.now());
+    const random = runtime?.random ?? (() => Math.random());
     const batch = config.batch;
     const enabled = Boolean(batch);
     const options = typeof batch === "object" ? batch : {};
     const intervalMs = typeof options.intervalMs === "number" && Number.isFinite(options.intervalMs) && options.intervalMs > 0 ? options.intervalMs : 1e4;
-    const maxEvents = typeof options.maxEvents === "number" && Number.isFinite(options.maxEvents) && options.maxEvents > 0 ? Math.floor(options.maxEvents) : 20;
+    const maxEvents = typeof options.maxEvents === "number" && Number.isFinite(options.maxEvents) && options.maxEvents >= 1 ? Math.floor(options.maxEvents) : 20;
     const queue = [];
     let timer = null;
+    let tokens = TOKEN_BURST;
+    let lastRefillAt = now2();
+    let backoffUntil = 0;
+    let consecutiveFailures = 0;
+    let circuitOpenUntil = 0;
+    let halfOpenInFlight = false;
+    let batchDueAt = 0;
+    let destroyed = false;
     const bytes = (body) => new TextEncoder().encode(body).length;
     const bodyFor = (events, sentAt = 1e12) => `{"batch":1,"sentAt":${sentAt},"events":[${events.join(",")}]}`;
     const singleBody = (json) => (sentAt) => json.length > 2 && json.endsWith("}") ? `${json.slice(0, -1)},"sentAt":${sentAt}}` : `{"sentAt":${sentAt}}`;
+    function clearTimer() {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+    }
     function blocked() {
       if (!isOptedOut()) return false;
       clearTimer();
       queue.length = 0;
       return true;
     }
+    function isCircuitOpen(t) {
+      return circuitOpenUntil > 0 && t < circuitOpenUntil;
+    }
+    function refillTokens() {
+      const currentNow = now2();
+      const elapsed = Math.max(0, currentNow - lastRefillAt);
+      if (currentNow > lastRefillAt) {
+        tokens = Math.min(TOKEN_BURST, tokens + elapsed / TOKEN_REFILL_MS);
+        lastRefillAt = currentNow;
+      }
+      return currentNow;
+    }
+    function enqueue(json) {
+      if (queue.length >= QUEUE_MAX) queue.shift();
+      queue.push(json);
+    }
+    function getRetryAfterHeader(res) {
+      if (!res || typeof res !== "object") return null;
+      const headers = res.headers;
+      if (!headers || typeof headers !== "object") return null;
+      if (typeof headers.get === "function") {
+        const getter = headers.get.bind(headers);
+        return getter("Retry-After") ?? getter("retry-after") ?? null;
+      }
+      for (const [key, value] of Object.entries(headers)) {
+        if (key.toLowerCase() === "retry-after" && typeof value === "string") return value;
+      }
+      return null;
+    }
+    function parseRetryAfterMs(raw, currentNow) {
+      if (!raw) return null;
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      if (/^\+?(?:\d+\.?\d*|\.\d+)$/.test(trimmed)) {
+        const seconds = Number(trimmed);
+        if (!Number.isFinite(seconds)) return null;
+        return Math.min(RETRY_AFTER_MAX, Math.max(RETRY_AFTER_MIN, Math.round(seconds * 1e3)));
+      }
+      if (/^-(?:\d+\.?\d*|\.\d+)$/.test(trimmed)) return null;
+      if (!/\d{4}|\d{2}:\d{2}/.test(trimmed)) return null;
+      const parsedDate = Date.parse(trimmed);
+      if (!Number.isFinite(parsedDate)) return null;
+      return Math.min(RETRY_AFTER_MAX, Math.max(RETRY_AFTER_MIN, parsedDate - currentNow));
+    }
+    function computeBackoffMs(failures) {
+      const base = Math.min(BACKOFF_MAX_BASE, 1e3 * 2 ** (failures - 1));
+      const rawRandom = random();
+      const r = Number.isFinite(rawRandom) ? Math.min(1, Math.max(0, rawRandom)) : 0.5;
+      return Math.round(base * (0.5 + 0.5 * r));
+    }
+    function scheduleDrain() {
+      clearTimer();
+      if (destroyed || blocked()) return;
+      if (queue.length === 0 || halfOpenInFlight) return;
+      const currentNow = refillTokens();
+      if (isCircuitOpen(currentNow)) {
+        queue.length = 0;
+        return;
+      }
+      const tokenWait = tokens >= 1 ? 0 : Math.ceil((1 - tokens) * TOKEN_REFILL_MS);
+      const backoffWait = Math.max(0, backoffUntil - currentNow);
+      const batchWait = enabled ? Math.max(0, batchDueAt - currentNow) : 0;
+      const wait = Math.max(tokenWait, backoffWait, batchWait);
+      timer = setTimeout(() => {
+        timer = null;
+        drainOne();
+      }, wait);
+    }
+    function handleSuccess(wasHalfOpenProbe) {
+      if (destroyed || blocked()) {
+        if (wasHalfOpenProbe) halfOpenInFlight = false;
+        return;
+      }
+      consecutiveFailures = 0;
+      if (wasHalfOpenProbe) {
+        circuitOpenUntil = 0;
+        halfOpenInFlight = false;
+        backoffUntil = 0;
+        if (queue.length > 0) scheduleDrain();
+        return;
+      }
+      if (queue.length > 0 && timer === null) scheduleDrain();
+    }
+    function handleClientError(wasHalfOpenProbe) {
+      if (destroyed || blocked()) {
+        if (wasHalfOpenProbe) halfOpenInFlight = false;
+        return;
+      }
+      consecutiveFailures = 0;
+      if (wasHalfOpenProbe) {
+        circuitOpenUntil = 0;
+        halfOpenInFlight = false;
+        backoffUntil = 0;
+      }
+      if (queue.length > 0 && (wasHalfOpenProbe || timer === null)) scheduleDrain();
+    }
+    function handleFailure(resForRetryAfter, wasHalfOpenProbe) {
+      if (destroyed || blocked()) {
+        if (wasHalfOpenProbe) halfOpenInFlight = false;
+        return;
+      }
+      const currentNow = now2();
+      if (wasHalfOpenProbe) {
+        halfOpenInFlight = false;
+        circuitOpenUntil = currentNow + CIRCUIT_OPEN_MS;
+        consecutiveFailures = CIRCUIT_FAILURE_THRESHOLD;
+        backoffUntil = 0;
+        clearTimer();
+        queue.length = 0;
+        return;
+      }
+      if (isCircuitOpen(currentNow)) {
+        clearTimer();
+        queue.length = 0;
+        return;
+      }
+      consecutiveFailures += 1;
+      if (consecutiveFailures >= CIRCUIT_FAILURE_THRESHOLD) {
+        circuitOpenUntil = currentNow + CIRCUIT_OPEN_MS;
+        halfOpenInFlight = false;
+        backoffUntil = 0;
+        clearTimer();
+        queue.length = 0;
+        return;
+      }
+      const retryAfterMs = resForRetryAfter !== null ? parseRetryAfterMs(getRetryAfterHeader(resForRetryAfter), currentNow) : null;
+      const delay = retryAfterMs ?? computeBackoffMs(consecutiveFailures);
+      backoffUntil = Math.max(backoffUntil, currentNow + delay);
+      if (queue.length > 0) scheduleDrain();
+    }
     function beaconHeaders(extra) {
-      const headers = new Headers({ "Content-Type": "application/json", ...config.apiKey && isHttpsUrl(config.beaconUrl) ? { "X-API-Key": config.apiKey } : {} });
+      const headers = new Headers({
+        "Content-Type": "application/json",
+        ...config.apiKey && isHttpsUrl(config.beaconUrl) ? { "X-API-Key": config.apiKey } : {}
+      });
       for (const [name, value] of Object.entries(extra)) headers.set(name, value);
       return headers;
     }
-    function post(body) {
+    function post(body, wasHalfOpenProbe) {
       const dispatch = (extra) => {
-        if (blocked()) return;
+        if (blocked()) {
+          if (wasHalfOpenProbe) halfOpenInFlight = false;
+          return;
+        }
+        if (isCircuitOpen(now2())) {
+          if (wasHalfOpenProbe) halfOpenInFlight = false;
+          clearTimer();
+          queue.length = 0;
+          return;
+        }
         try {
-          fetch(config.beaconUrl, { method: "POST", headers: beaconHeaders(extra), body: body(Date.now()), keepalive: true }).catch(() => {
-          });
+          Promise.resolve(
+            fetch(config.beaconUrl, {
+              method: "POST",
+              headers: beaconHeaders(extra),
+              body: body(now2()),
+              keepalive: true
+            })
+          ).then(
+            (res) => {
+              if (destroyed || blocked()) {
+                if (wasHalfOpenProbe) halfOpenInFlight = false;
+                return;
+              }
+              if (res == null || typeof res.status !== "number") {
+                handleSuccess(wasHalfOpenProbe);
+                return;
+              }
+              const status2 = res.status;
+              if (status2 === 429) {
+                handleFailure(res, wasHalfOpenProbe);
+              } else if (status2 >= 500) {
+                handleFailure(null, wasHalfOpenProbe);
+              } else if (status2 >= 400) {
+                handleClientError(wasHalfOpenProbe);
+              } else {
+                handleSuccess(wasHalfOpenProbe);
+              }
+            },
+            () => {
+              handleFailure(null, wasHalfOpenProbe);
+            }
+          );
         } catch {
+          handleFailure(null, wasHalfOpenProbe);
         }
       };
       const configured = config.headers;
@@ -55631,6 +56469,10 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         return;
       }
       Promise.resolve().then(() => configured()).then(dispatch).catch((error) => {
+        if (blocked()) {
+          if (wasHalfOpenProbe) halfOpenInFlight = false;
+          return;
+        }
         logger2.debug("Analytics headers() failed; sending without them", { error });
         dispatch({});
       });
@@ -55657,8 +56499,8 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       }
     }
     function unload(body) {
-      if (blocked()) return;
-      if (navigator.sendBeacon) {
+      if (destroyed || blocked()) return;
+      if (typeof navigator !== "undefined" && navigator.sendBeacon) {
         let url = config.beaconUrl;
         if (config.apiKey && isHttpsUrl(config.beaconUrl)) {
           try {
@@ -55671,56 +56513,174 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           }
         }
         try {
-          if (!blocked() && navigator.sendBeacon(url, new Blob([body(Date.now())], { type: "application/json" }))) return;
+          if (!destroyed && !blocked() && navigator.sendBeacon(url, new Blob([body(now2())], { type: "application/json" }))) {
+            return;
+          }
         } catch {
         }
       }
-      if (blocked()) return;
+      if (destroyed || blocked()) return;
       const extra = unloadHeaders();
+      if (destroyed || blocked()) return;
       try {
-        fetch(config.beaconUrl, { method: "POST", headers: beaconHeaders(extra), body: body(Date.now()), keepalive: true }).catch(() => {
+        Promise.resolve(
+          fetch(config.beaconUrl, {
+            method: "POST",
+            headers: beaconHeaders(extra),
+            body: body(now2()),
+            keepalive: true
+          })
+        ).catch(() => {
         });
       } catch {
       }
     }
-    function clearTimer() {
-      if (timer !== null) clearTimeout(timer);
-      timer = null;
+    function popBatchUnit(limit = maxEvents) {
+      const first = queue[0];
+      if (first === void 0) return null;
+      if (bytes(bodyFor([first])) > MAX_BATCH_BYTES) {
+        queue.shift();
+        return singleBody(first);
+      }
+      const events = [];
+      while (queue.length > 0 && events.length < limit) {
+        const next = queue[0];
+        if (next === void 0) break;
+        if (bytes(bodyFor([...events, next])) > MAX_BATCH_BYTES) break;
+        queue.shift();
+        events.push(next);
+      }
+      if (events.length === 0) return null;
+      return (sentAt) => bodyFor(events, sentAt);
     }
-    function flushWith(dispatch) {
-      if (blocked()) return;
+    function drainOne() {
+      if (destroyed || blocked()) return;
+      if (config.customBeacon) return;
+      const currentNow = refillTokens();
+      if (isCircuitOpen(currentNow)) {
+        clearTimer();
+        queue.length = 0;
+        return;
+      }
+      batchDueAt = 0;
+      if (queue.length === 0 || halfOpenInFlight) {
+        clearTimer();
+        return;
+      }
+      if (currentNow < backoffUntil || tokens < 1) {
+        scheduleDrain();
+        return;
+      }
       clearTimer();
-      if (queue.length) {
-        const events = queue.splice(0);
-        dispatch((sentAt) => bodyFor(events, sentAt));
+      let unit = null;
+      if (enabled) {
+        unit = popBatchUnit();
+      } else {
+        const first = queue.shift();
+        if (first !== void 0) unit = singleBody(first);
+      }
+      if (!unit) return;
+      tokens -= 1;
+      const wasProbe = circuitOpenUntil > 0;
+      if (wasProbe) halfOpenInFlight = true;
+      post(unit, wasProbe);
+      if (!destroyed && !blocked() && !isCircuitOpen(now2()) && queue.length > 0) {
+        scheduleDrain();
       }
     }
     function send(payload) {
-      if (blocked()) return;
+      if (destroyed || blocked()) return;
       if (config.customBeacon) {
         config.customBeacon(config.beaconUrl, payload);
         return;
       }
+      const currentNow = refillTokens();
+      if (isCircuitOpen(currentNow)) {
+        clearTimer();
+        queue.length = 0;
+        return;
+      }
       const json = safeStringify(payload);
       if (!enabled) {
-        post(singleBody(json));
+        if (!halfOpenInFlight && currentNow >= backoffUntil && queue.length === 0 && tokens >= 1) {
+          tokens -= 1;
+          const wasProbe = circuitOpenUntil > 0;
+          if (wasProbe) halfOpenInFlight = true;
+          post(singleBody(json), wasProbe);
+          return;
+        }
+        enqueue(json);
+        scheduleDrain();
         return;
       }
-      if (bytes(bodyFor([json])) > 6e4) {
-        flushWith(post);
-        post(singleBody(json));
+      if (bytes(bodyFor([json])) > MAX_BATCH_BYTES) {
+        if (queue.length > 0) drainOne();
+        const afterNow = refillTokens();
+        if (destroyed || blocked()) return;
+        if (isCircuitOpen(afterNow)) {
+          clearTimer();
+          queue.length = 0;
+          return;
+        }
+        if (!halfOpenInFlight && afterNow >= backoffUntil && queue.length === 0 && tokens >= 1) {
+          tokens -= 1;
+          const wasProbe = circuitOpenUntil > 0;
+          if (wasProbe) halfOpenInFlight = true;
+          post(singleBody(json), wasProbe);
+          return;
+        }
+        enqueue(json);
+        batchDueAt = 0;
+        scheduleDrain();
         return;
       }
-      if (queue.length && bytes(bodyFor([...queue, json])) > 6e4) flushWith(post);
-      queue.push(json);
+      if (queue.length > 0 && bytes(bodyFor([...queue, json])) > MAX_BATCH_BYTES) {
+        drainOne();
+        if (destroyed || blocked()) return;
+        if (isCircuitOpen(now2())) {
+          clearTimer();
+          queue.length = 0;
+          return;
+        }
+      }
+      const wasEmpty = queue.length === 0;
+      enqueue(json);
       if (queue.length >= maxEvents || payload.event === "viewEnd" || payload.event === "error" && payload.fatal === true) {
-        flushWith(post);
-      } else if (timer === null) timer = setTimeout(() => flushWith(post), intervalMs);
+        drainOne();
+      } else if (wasEmpty) {
+        batchDueAt = now2() + intervalMs;
+        scheduleDrain();
+      } else if (timer === null) {
+        if (batchDueAt === 0) batchDueAt = now2() + intervalMs;
+        scheduleDrain();
+      }
+    }
+    function flushUnload() {
+      if (destroyed || blocked()) return;
+      if (config.customBeacon) return;
+      if (circuitOpenUntil > 0) {
+        clearTimer();
+        queue.length = 0;
+        return;
+      }
+      clearTimer();
+      if (!enabled) {
+        const first = queue.shift();
+        if (first !== void 0) unload(singleBody(first));
+        return;
+      }
+      const unit = popBatchUnit();
+      if (unit) unload(unit);
     }
     function sendUnload(payload) {
-      if (blocked()) return;
+      if (destroyed || blocked()) return;
       if (config.customBeacon) {
         config.customBeacon(config.beaconUrl, payload);
+        return;
+      }
+      if (circuitOpenUntil > 0) {
+        clearTimer();
+        queue.length = 0;
         return;
       }
       const json = safeStringify(payload);
@@ -55728,15 +56688,32 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         unload(singleBody(json));
         return;
       }
-      if (queue.length && bytes(bodyFor([...queue, json])) > 6e4) flushWith(unload);
-      if (bytes(bodyFor([json])) > 6e4) {
+      clearTimer();
+      if (queue.length > 0 && bytes(bodyFor([...queue, json])) > MAX_BATCH_BYTES) {
+        while (queue.length > 0) {
+          const unit = popBatchUnit(QUEUE_MAX);
+          if (!unit) break;
+          unload(unit);
+        }
+      }
+      if (bytes(bodyFor([json])) > MAX_BATCH_BYTES) {
         unload(singleBody(json));
         return;
       }
-      queue.push(json);
-      flushWith(unload);
+      enqueue(json);
+      while (queue.length > 0) {
+        const unit = popBatchUnit(QUEUE_MAX);
+        if (!unit) break;
+        unload(unit);
+      }
     }
-    return { send, sendUnload, flush: () => flushWith(post), flushUnload: () => flushWith(unload) };
+    function destroy() {
+      destroyed = true;
+      halfOpenInFlight = false;
+      clearTimer();
+      queue.length = 0;
+    }
+    return { send, sendUnload, flush: drainOne, flushUnload, destroy };
   }
 
   // packages/plugins/analytics/src/stall-progress.ts
@@ -55973,6 +56950,15 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
   var MAX_PRE_INIT_EVENTS = 50;
   var DEFAULT_IDLE_TIMEOUT = 30 * 60 * 1e3;
   var SEEK_EMISSION_INTERVAL_MS = 1e3;
+  var MIN_HEARTBEAT_INTERVAL_MS = 1e3;
+  var DEFAULT_HEARTBEAT_INTERVAL_MS = 1e4;
+  var HIDE_HEARTBEAT_DEBOUNCE_MS = 5e3;
+  function resolveHeartbeatInterval(raw) {
+    if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
+      return DEFAULT_HEARTBEAT_INTERVAL_MS;
+    }
+    return Math.max(MIN_HEARTBEAT_INTERVAL_MS, raw);
+  }
   var DEFAULT_CONFIG5 = {
     heartbeatInterval: 1e4,
     rebufferGraceMs: 250,
@@ -56043,7 +57029,11 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
     let latencySampler = createLatencySampler();
     let liveMode = "edge";
     let pendingLiveReading = null;
-    const transport = createTransport(mergedConfig, { debug: (...args) => api?.logger.debug(...args) }, () => privacyOptOut(mergedConfig.respectDoNotTrack));
+    let lastHideHeartbeatAt = null;
+    function createPluginTransport() {
+      return createTransport(mergedConfig, { debug: (...args) => api?.logger.debug(...args) }, () => privacyOptOut(mergedConfig.respectDoNotTrack));
+    }
+    let transport = createPluginTransport();
     let viewContext = {};
     let segmentCount = 0;
     let segmentBytes = 0;
@@ -56496,13 +57486,14 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       pauseStartTime = null;
       playRequestPending = false;
       liveMode = "edge";
+      lastHideHeartbeatAt = null;
       sendBeacon("viewStart", viewContext);
       if (heartbeatTimer) {
         clearInterval(heartbeatTimer);
       }
       heartbeatTimer = setInterval(
         onHeartbeatTick,
-        mergedConfig.heartbeatInterval || 1e4
+        resolveHeartbeatInterval(mergedConfig.heartbeatInterval)
       );
     }
     function flushPreInitEvents() {
@@ -56555,12 +57546,12 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         video: trackVideo(track)
       };
     }
-    function sourceKey(url) {
+    function sourceKey2(url) {
       return url.split(/[?#]/, 1)[0];
     }
     function onSourceChange(src) {
       if (!pendingTrack) return;
-      if (pendingTrack.src !== null && sourceKey(pendingTrack.src) !== sourceKey(src)) return;
+      if (pendingTrack.src !== null && sourceKey2(pendingTrack.src) !== sourceKey2(src)) return;
       const { trackId, video: next } = pendingTrack;
       const ownedByTrack = currentTrackId !== null;
       pendingTrack = null;
@@ -56768,10 +57759,10 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         const src = event.value.src;
         onSourceChange(typeof src === "string" ? src : "");
         if (typeof src === "string" && src !== "") {
-          if (session.viewEnd !== null && sourceKey(src) !== lastSourceKey) {
+          if (session.viewEnd !== null && sourceKey2(src) !== lastSourceKey) {
             startView(null);
           }
-          lastSourceKey = sourceKey(src);
+          lastSourceKey = sourceKey2(src);
         }
         resetFrames();
         return;
@@ -57172,10 +58163,15 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       if (document.hidden) {
         session.exitType = "background";
         seekWindow.flushPending(false);
-        sendHeartbeat();
+        const hideNow = Date.now();
+        if (lastHideHeartbeatAt === null || hideNow - lastHideHeartbeatAt >= HIDE_HEARTBEAT_DEBOUNCE_MS) {
+          lastHideHeartbeatAt = hideNow;
+          sendHeartbeat();
+        }
         transport.flush();
       } else {
         session.exitType = null;
+        transport.flush();
       }
     }
     function onBeforeUnload() {
@@ -57195,9 +58191,12 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       /** Begin the first view and subscribe to player and page events. @param pluginApi - Core plugin API. */
       async init(pluginApi) {
         api = pluginApi;
+        transport.destroy();
+        transport = createPluginTransport();
+        lastHideHeartbeatAt = null;
         statePlaying = api.getState("playing") === true;
         const initialSrc = api.getState("source")?.src;
-        lastSourceKey = typeof initialSrc === "string" && initialSrc !== "" ? sourceKey(initialSrc) : null;
+        lastSourceKey = typeof initialSrc === "string" && initialSrc !== "" ? sourceKey2(initialSrc) : null;
         viewContext = pageContext(mergedConfig.playerInitTime);
         startView();
         flushPreInitEvents();
@@ -57273,6 +58272,8 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           sendViewEnd();
         }
         transport.flush();
+        transport.destroy();
+        lastHideHeartbeatAt = null;
         discardPendingPause();
         cancelPendingRebuffer();
         cancelFrameConfirmation();
@@ -59548,7 +60549,7 @@ ${indent}src: ${tsString(config.src)},`;
   }
 
   // demo/demo.ts
-  var VERSION = true ? "1.28.1" : "dev";
+  var VERSION = true ? "1.28.2" : "dev";
   window.SCARLETT_VERSION = VERSION;
   var VIDEO_DURATION_SECONDS = 634;
   var CAPTIONS_VTT_EN = `WEBVTT
@@ -59746,10 +60747,11 @@ Cada trampa se prueba una sola vez.
         createGesturesPlugin(),
         // Two demo subtitle tracks, served from blob: URLs built out of the
         // strings above. The plugin appends a <track> per source on media:loaded
-        // and mirrors the video's TextTrackList into `textTracks` state, which is
-        // what lights up the captions button and the settings menu's Captions
-        // row. `autoSelect` is left off so captions start hidden, the way a
-        // viewer expects.
+        // (a load marked `native-pause-resume` keeps the ones already there, and
+        // the viewer's choice) and mirrors the video's TextTrackList into
+        // `textTracks` state, which is what lights up the captions button and the
+        // settings menu's Captions row. `autoSelect` is left off so captions
+        // start hidden, the way a viewer expects.
         createCaptionsPlugin({
           sources: [
             { language: "en", label: "English", src: vttObjectUrl(CAPTIONS_VTT_EN) },

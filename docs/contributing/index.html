@@ -46,7 +46,7 @@
       <a href="../#start">Get started</a>
       <a class="github" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player" target="_blank" rel="noopener">GitHub ↗</a>
     </nav>
-    <span class="version-badge" id="version">v1.28.1</span>
+    <span class="version-badge" id="version">v1.28.2</span>
   </header>
 
   <main id="main" class="docs wrap">
@@ -441,10 +441,15 @@ each package to npm through trusted publishing (OIDC, no token), tags
 <code>v&lt;version&gt;</code>, creates the GitHub release, and uploads the embed bundles to the
 CDN through <code>scripts/upload-cdn.sh</code>. A merge without a changeset releases
 nothing and only rebuilds the demo. Versions are never bumped by hand.</p>
-<p>If a publish target fails, fix the cause and start the workflow again from
-Actions &gt; Release &gt; Run workflow on <code>main</code>. Packages already on npm are
-skipped. Do not use &quot;Re-run jobs&quot; on the failed run: it would version the old
-merge commit again and stop when <code>main</code> already has the release commit.</p>
+<p>If a step in the <code>release</code> job fails before the tag is created, fix the cause
+and start the workflow again from Actions &gt; Release &gt; Run workflow on <code>main</code>.
+Packages already on npm are skipped. Do not retry that run with &quot;Re-run failed
+jobs&quot;: it would version the old merge commit again and stop when <code>main</code> already
+has the release commit.</p>
+<p>The <code>cdn</code> and <code>notify</code> jobs are the exception: they run only after <code>release</code>
+succeeded, which means the tag <code>v&lt;version&gt;</code> exists and <code>cdn-payload</code> is
+uploaded, so a fresh Run workflow finds the tag and skips them both. Retry
+failures in those two jobs with &quot;Re-run failed jobs&quot; instead.</p>
 <p>Slack release notifications are opt-in. When enabled, once a release is fully
 out (npm, demo, tag, GitHub release and CDN), the <code>notify</code> job posts one Slack
 message with the version, the changelog entries (de-duplicated across packages)
@@ -679,7 +684,7 @@ source</li>
       <a href="https://www.npmjs.com/package/@scarlett-player/core">npm ↗</a>
       <a href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/LICENSE">MIT license</a>
       <a href="../llms.txt" title="The documentation as Markdown, for AI coding agents">llms.txt</a>
-      <a id="release" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/releases/tag/v1.28.1">v1.28.1</a>
+      <a id="release" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/releases/tag/v1.28.2">v1.28.2</a>
     </div>
   </footer>
 </body>
