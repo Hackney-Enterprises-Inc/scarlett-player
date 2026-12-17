@@ -617,7 +617,17 @@ is 1.19.1, so newer `data-analytics-anonymous`,
 `data-analytics-respect-dnt` and `data-analytics-batch` attributes only work
 when the embed bundle is separately repinned to a version that supports them;
 an attribute alone never enables analytics without `data-analytics-beacon-url`.
-See the [analytics README](../packages/plugins/analytics/README.md) for the
+
+The transport uses a shared **15-burst / 120-per-min (1-per-500ms) token
+bucket** and a **50-event FIFO drop-oldest queue** across both unbatched and
+batched modes. On **429** it honours `Retry-After` (1s–300s; cross-origin
+endpoints need `Access-Control-Expose-Headers: Retry-After`), falling back to
+**jittered exponential backoff** (1s–30s, 0.5x–1.0x) for 5xx/network errors
+or unreadable headers. Failed payloads are never retried. **5 consecutive
+failures** open a **300s circuit breaker** that skips normal and unload sends
+until a single half-open probe succeeds. `heartbeatInterval` floors at
+**1000ms**, and the hide heartbeat is debounced to **5000ms** with a
+single-unit visibility flush. See the [analytics README](../packages/plugins/analytics/README.md) for the
 full accounting and wire contract.
 
 ## Error and reconnect model

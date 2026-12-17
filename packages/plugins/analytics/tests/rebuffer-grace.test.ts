@@ -83,14 +83,14 @@ describe('rebuffer grace', () => {
   );
 
   it('does not credit pending grace to playTime at a heartbeat', async () => {
-    h = await createHarness({ heartbeatInterval: 100 });
+    h = await createHarness({ heartbeatInterval: 1000, rebufferGraceMs: 1500 });
     h.play();
-    vi.advanceTimersByTime(50);
+    vi.advanceTimersByTime(500);
     h.bus.emit('media:waiting', undefined);
-    vi.advanceTimersByTime(50);
-    expect(h.sent('heartbeat')[0]).toMatchObject({ watchTime: 100, playTime: 50, rebufferCount: 0 });
+    vi.advanceTimersByTime(500);
+    expect(h.sent('heartbeat')[0]).toMatchObject({ watchTime: 1000, playTime: 500, rebufferCount: 0 });
     h.bus.emit('playback:play', undefined);
-    expect(h.plugin.getMetrics().playTime).toBe(50);
+    expect(h.plugin.getMetrics().playTime).toBe(500);
   });
 
   it('drops the production element-seek tails of 11 ms and 0 ms', async () => {

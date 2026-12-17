@@ -96,7 +96,7 @@ const player = await createPlayer({
   customDimensions?: Record<string, string | number | boolean>;
 
   // Behavior
-  heartbeatInterval?: number;     // Default: 10000ms (10 seconds)
+  heartbeatInterval?: number;     // Default: 10000ms (10 seconds); minimum 1000ms (<= 0 or non-finite falls back to 10000ms)
   rebufferGraceMs?: number;       // Default: 250ms; 0 opens synchronously; negative/non-finite uses 250
   idleTimeout?: number;           // Default: 1800000ms (30 min); 0 disables; negative/non-finite uses the default (see Idle views)
   errorSampleRate?: number;       // Default: 1.0 (100%)
@@ -794,6 +794,30 @@ is called once per batch. On pagehide the queued events and unload viewEnd use
 falling back to keepalive fetch. `customBeacon` always receives individual
 payloads without transport-added `sentAt`, even when batching is enabled.
 
+### Rate limiting, backoff, and circuit breaker
+
+A single **token bucket** is shared across unbatched (default) and batched modes:
+it allows a **15-request burst**, refilling **1 token every 500ms** (120/min).
+When throttled or backed off, a **50-event FIFO drop-oldest queue** holds
+overflow events. **`customBeacon` bypasses these transport limits.**
+
+**Visibility handling:** hiding the tab debounces the hide heartbeat to at
+least **5000ms** (the first hide per view always sends) and flushes at most
+one unit: ≤ `maxEvents` / ≤ 60,000 UTF-8 bytes batched, ≤ 1 event unbatched.
+Returning to the foreground flushes at most one unit.
+
+**Backoff on 429, 5xx, and network errors:** failed payloads are dropped and
+never retried in a loop; `beaconSeq` gaps are expected. On **429**, the
+transport honours `Retry-After` (delta-seconds or HTTP-date, clamped to
+**1s..300s**). When the header is missing, unreadable, or the failure is a
+**5xx** or network error, the transport applies **jittered exponential
+backoff**: `1s * 2^(n-1)`, capped at **30s**, with **0.5x..1.0x jitter**.
+
+**Circuit breaker:** **5 consecutive failures** open the circuit for **300s**,
+clearing queued events and skipping normal and unload sends. After cooldown
+a single half-open probe is sent; success closes the circuit, failure restarts
+the 300s cool-off.
+
 ### Endpoint Requirements
 
 Your beacon endpoint should:
@@ -804,6 +828,10 @@ Your beacon endpoint should:
 4. Return quickly (don't block analytics on slow processing)
 5. Authenticate from either the `X-API-Key` header or the `api_key` query
    parameter, if you set `apiKey` (see below)
+
+Cross-origin endpoints returning **429** must include
+`Access-Control-Expose-Headers: Retry-After` so browser `fetch` can read the
+header; otherwise the transport falls back to exponential backoff.
 
 ### API key transport
 

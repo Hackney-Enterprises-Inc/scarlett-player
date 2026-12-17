@@ -134,6 +134,26 @@ const DEFAULT_IDLE_TIMEOUT = 30 * 60 * 1000;
  */
 const SEEK_EMISSION_INTERVAL_MS = 1000;
 
+/** Minimum allowed heartbeat interval (ms) to prevent beacon storms. */
+const MIN_HEARTBEAT_INTERVAL_MS = 1000;
+
+/** Default heartbeat interval (ms) used when unconfigured or invalid. */
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 10000;
+
+/** Minimum interval (ms) between visibility-hide heartbeats in the same view. */
+const HIDE_HEARTBEAT_DEBOUNCE_MS = 5000;
+
+/**
+ * Clamp `heartbeatInterval` to at least 1000ms, falling back to 10000ms for
+ * missing, non-finite, or non-positive values.
+ */
+function resolveHeartbeatInterval(raw: number | undefined): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+    return DEFAULT_HEARTBEAT_INTERVAL_MS;
+  }
+  return Math.max(MIN_HEARTBEAT_INTERVAL_MS, raw);
+}
+
 /**
  * Default analytics configuration.
  */
@@ -302,7 +322,17 @@ export function createAnalyticsPlugin(
   let liveMode: 'edge' | 'awaiting' | 'dvr' = 'edge';
   // Finish a reading once its edge flag lands, or before the next reading.
   let pendingLiveReading: (() => void) | null = null;
-  const transport = createTransport(mergedConfig, { debug: (...args) => api?.logger.debug(...args) }, () => privacyOptOut(mergedConfig.respectDoNotTrack));
+  let lastHideHeartbeatAt: number | null = null;
+  /**
+   * Build a fresh transport for one lifecycle. A transport's `destroy()` is
+   * permanent, so every `init()` replaces the instance instead of reusing a
+   * silenced one (HEI-SCARLETT-120).
+   * @returns A new transport over the merged config, debug logger, and privacy check.
+   */
+  function createPluginTransport(): ReturnType<typeof createTransport> {
+    return createTransport(mergedConfig, { debug: (...args) => api?.logger.debug(...args) }, () => privacyOptOut(mergedConfig.respectDoNotTrack));
+  }
+  let transport = createPluginTransport();
   let viewContext: Record<string, string | number> = {};
   // Only retain interval totals, never fragment data or signed segment URLs.
   let segmentCount = 0;
@@ -1055,6 +1085,7 @@ export function createAnalyticsPlugin(
     pauseStartTime = null;
     playRequestPending = false;
     liveMode = 'edge';
+    lastHideHeartbeatAt = null;
 
     sendBeacon('viewStart', viewContext);
 
@@ -1063,7 +1094,7 @@ export function createAnalyticsPlugin(
     }
     heartbeatTimer = setInterval(
       onHeartbeatTick,
-      mergedConfig.heartbeatInterval || 10000
+      resolveHeartbeatInterval(mergedConfig.heartbeatInterval)
     );
   }
 
@@ -2391,12 +2422,17 @@ export function createAnalyticsPlugin(
       session.exitType = 'background';
       // A held player seek target goes out ahead of the heartbeat/flush.
       seekWindow.flushPending(false);
-      sendHeartbeat();
+      const hideNow = Date.now();
+      if (lastHideHeartbeatAt === null || hideNow - lastHideHeartbeatAt >= HIDE_HEARTBEAT_DEBOUNCE_MS) {
+        lastHideHeartbeatAt = hideNow;
+        sendHeartbeat();
+      }
       transport.flush();
     } else {
       // Reset exitType when returning to foreground so that a subsequent
       // pagehide does not inherit the stale 'background' label.
       session.exitType = null;
+      transport.flush();
     }
   }
 
@@ -2436,6 +2472,11 @@ export function createAnalyticsPlugin(
     /** Begin the first view and subscribe to player and page events. @param pluginApi - Core plugin API. */
     async init(pluginApi: IPluginAPI): Promise<void> {
       api = pluginApi;
+      // A prior destroy() permanently silences its transport; a re-init needs
+      // a fresh instance or every beacon of the new lifecycle is dropped.
+      transport.destroy();
+      transport = createPluginTransport();
+      lastHideHeartbeatAt = null;
       statePlaying = api.getState('playing') === true;
       // A source already loaded when the plugin starts (an init after load())
       // is the one whose provider re-writes must not reopen a closed view
@@ -2534,6 +2575,9 @@ export function createAnalyticsPlugin(
         sendViewEnd();
       }
       transport.flush();
+      transport.destroy();
+      // No stale hide-debounce state survives a destroyed plugin.
+      lastHideHeartbeatAt = null;
 
       discardPendingPause();
       cancelPendingRebuffer();
