@@ -854,6 +854,15 @@ export function createHLSPluginWith(
    * `playback:blocked` (reserved for core `playback:play` commands) or a
    * synthetic `playback:pause`.
    *
+   * Each state write notifies subscribers synchronously, and a listener
+   * reacting to one may start a replacement load, a provider switch or a
+   * destroy. Load and element ownership are therefore rechecked after every
+   * write and before the pause bookkeeping, the same guard the sibling resume
+   * paths use: when superseded mid-refusal, the abandoned resume stops there,
+   * so it never overwrites the superseder's state nor runs `syncPaused()` and
+   * `onPausedChanged()` - and its pause-release timer - for a session it no
+   * longer owns.
+   *
    * @param session - `loadSession` active when the reload began
    * @param context - Log prefix identifying which reload site tried to resume
    * @param media - Optional element override (defaults to active `video`)
@@ -872,11 +881,21 @@ export function createHLSPluginWith(
       const reason = err instanceof Error ? (err.message || err.name) : String(err);
       api.logger.info(`${context}: resume refused; waiting for the viewer`, { reason });
       if (el.paused) {
+        // Each write runs listeners that may start something else: a
+        // replacement load, switch or destroy supersedes the refusal, and the
+        // abandoned resume must not write over it or release for it
+        const superseded = (): boolean =>
+          session !== loadSession || !api || el !== video;
         api.setState('playing', false);
+        if (superseded()) return;
         api.setState('paused', true);
+        if (superseded()) return;
         api.setState('playbackState', stallCountable ? 'paused' : 'ready');
+        if (superseded()) return;
         api.setState('waiting', false);
+        if (superseded()) return;
         api.setState('buffering', false);
+        if (superseded()) return;
         syncPaused(true);
         onPausedChanged(true);
       }

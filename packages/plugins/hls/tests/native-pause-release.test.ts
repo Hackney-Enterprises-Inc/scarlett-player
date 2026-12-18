@@ -693,6 +693,137 @@ describe('native pause release', () => {
       expect(vi.getTimerCount()).toBe(0);
     });
 
+    /**
+     * A deferred native load whose in-load retry has landed: the site's
+     * fire-and-forget resume is one `loadedmetadata` away, and it runs on the
+     * element the attachment captured (the videoEl override).
+     */
+    const retryResumePending = async (): Promise<ReturnType<typeof createHLSPlugin>> => {
+      const plugin = createHLSPlugin({ autoStartLoad: false });
+      await plugin.init(api);
+      await plugin.loadSource(SRC);
+
+      // The tap begins the initial fetch (which carries playAfterRetry) and
+      // marks play intent; the first fetch then fails and the backoff retry
+      // re-runs the load algorithm on the element
+      void getVideo().play();
+      getVideo().dispatchEvent(new Event('play'));
+      getVideo().dispatchEvent(new Event('waiting'));
+      fireVideoError(getVideo(), 4, 'transient 503');
+      await vi.advanceTimersByTimeAsync(2_000);
+      api.emit.mockClear();
+      return plugin;
+    };
+
+    it('writes nothing more when a load starts from the refusal playing write', async () => {
+      const plugin = await reconnecting();
+      playStub().mockRejectedValueOnce(
+        new DOMException('Play request was denied', 'NotAllowedError')
+      );
+      const next = replacement(plugin);
+      const fired = onceOnWrite(
+        (e) => e.key === 'playing' && e.value === false,
+        next.start
+      );
+
+      await metadata();
+      await flush();
+
+      expect(fired()).toBe(true);
+      // The replacement's loading state survives the refused resume: the
+      // stale path wrote nothing over it
+      expect(state.playbackState).toBe('loading');
+      expect(state.buffering).toBe(true);
+      expect(state.paused).toBe(false);
+
+      api.emit.mockClear();
+      // The helper's own timed release logged before this point; only the
+      // replacement's window counts from here
+      api.logger.info.mockClear();
+      await expectCleanReplacement(next.record);
+      // Nothing was armed for the replacement session: past
+      // nativePauseReleaseMs the source is still on the element
+      expect(getVideo().getAttribute('src')).toBe(SRC);
+      expect(
+        api.logger.info.mock.calls.filter(([message]) =>
+          String(message).includes('releasing it')
+        )
+      ).toHaveLength(0);
+      await plugin.destroy();
+    });
+
+    it('leaves no writes or timers when the destroy lands inside the refusal', async () => {
+      vi.useFakeTimers();
+      const plugin = await retryResumePending();
+      let writesAtDestroy = 0;
+      const fired = onceOnWrite(
+        (e) => e.key === 'playing' && e.value === false,
+        () => {
+          writesAtDestroy = api.setState.mock.calls.length;
+          void plugin.destroy();
+        }
+      );
+      playStub().mockRejectedValueOnce(
+        new DOMException('Play request was denied', 'NotAllowedError')
+      );
+
+      getVideo().dispatchEvent(new Event('loadedmetadata'));
+      await flush();
+
+      expect(fired()).toBe(true);
+      // The destroyed plugin left the refusal: only its own teardown writes
+      // follow the destroy, none of the abandoned resume's
+      const afterDestroy = api.setState.mock.calls
+        .slice(writesAtDestroy)
+        .map(([key]) => key);
+      expect(afterDestroy).not.toContain('paused');
+      expect(afterDestroy).not.toContain('playbackState');
+      expect(afterDestroy).not.toContain('waiting');
+      expect(afterDestroy).not.toContain('buffering');
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('writes nothing for the override-element resume when a load starts from its playing write', async () => {
+      vi.useFakeTimers();
+      const plugin = await retryResumePending();
+      const next = replacement(plugin);
+      const fired = onceOnWrite(
+        (e) => e.key === 'playing' && e.value === false,
+        next.start
+      );
+      playStub().mockRejectedValueOnce(
+        new DOMException('Play request was denied', 'NotAllowedError')
+      );
+
+      getVideo().dispatchEvent(new Event('loadedmetadata'));
+      await flush();
+
+      expect(fired()).toBe(true);
+      // The resume ran on the element the attachment captured; the load
+      // started from the refusal superseded it, and the abandoned resume
+      // wrote nothing after that - no paused bookkeeping for it
+      const trigger = api.setState.mock.calls.findIndex(
+        ([key, value]) => key === 'playing' && value === false
+      );
+      expect(trigger).toBeGreaterThanOrEqual(0);
+      const afterTrigger = api.setState.mock.calls
+        .slice(trigger + 1)
+        .map(([key]) => key);
+      expect(afterTrigger).not.toContain('paused');
+
+      // What is left is the replacement: it settled, and no release was
+      // armed or run for it
+      expect(next.record.outcome).toBe('resolved');
+      await vi.advanceTimersByTimeAsync(30_001);
+      expect(
+        api.logger.info.mock.calls.filter(([message]) =>
+          String(message).includes('releasing it')
+        )
+      ).toHaveLength(0);
+      await plugin.destroy();
+    });
+
     // Stress pass: every interleaving point against every way of superseding,
     // each on a fresh player, repeated to flush out state left between runs
     it('survives every interleaving point under repeated supersession', async () => {
