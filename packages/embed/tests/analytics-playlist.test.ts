@@ -25,6 +25,19 @@ const playlistSource = '../../plugins/playlist/src/index';
 const nativeSource = '../../plugins/native/src/index';
 const mediaSessionSource = '../../plugins/media-session/src/index';
 
+// Module-local registry of timers started through scheduleTracked. A bare
+// setTimeout can fire after Vitest tears the jsdom environment down between
+// files, so every timer this file starts is tracked here and swept in the
+// lock-screen suite's afterEach. The handle is kept until teardown clears it,
+// not dropped when the callback runs, so a leak is observable.
+const trackedTimers = new Set<ReturnType<typeof setTimeout>>();
+
+function scheduleTracked(fn: () => void, ms: number): ReturnType<typeof setTimeout> {
+  const handle = setTimeout(fn, ms);
+  trackedTimers.add(handle);
+  return handle;
+}
+
 type Beacon = Record<string, unknown>;
 
 const stubProvider = (): any => ({
@@ -216,7 +229,7 @@ describe('embed lock-screen metadata', () => {
     vi.spyOn(HTMLMediaElement.prototype, 'canPlayType').mockReturnValue('probably');
     vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
     vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(function (this: HTMLMediaElement) {
-      setTimeout(() => this.dispatchEvent(new Event('loadedmetadata')), 0);
+      scheduleTracked(() => this.dispatchEvent(new Event('loadedmetadata')), 0);
     });
   });
 
@@ -226,6 +239,17 @@ describe('embed lock-screen metadata', () => {
     delete (navigator as unknown as Record<string, unknown>).mediaSession;
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+    // Sweep every timer this test started, so none can fire after the jsdom
+    // environment is torn down. A handle is only dropped here, never when its
+    // callback runs, so a timer that already fired is still cleared harmlessly.
+    for (const handle of trackedTimers) {
+      clearTimeout(handle);
+      trackedTimers.delete(handle);
+    }
+    expect(
+      trackedTimers.size,
+      `uncancelled tracked timers left pending: ${trackedTimers.size}`
+    ).toBe(0);
   });
 
   async function audioEmbed(config: Record<string, unknown>) {
@@ -304,13 +328,13 @@ describe('embed lock-screen metadata', () => {
 
   it('does not overwrite a track the viewer moved to while the first source was loading', async () => {
     vi.mocked(HTMLMediaElement.prototype.load).mockImplementation(function (this: HTMLMediaElement) {
-      setTimeout(() => this.dispatchEvent(new Event('loadedmetadata')), 20);
+      scheduleTracked(() => this.dispatchEvent(new Event('loadedmetadata')), 20);
     });
     let playlist: any;
     const { createPlaylistPlugin } = await import(/* @vite-ignore */ playlistSource);
     const { createNativePlugin } = await import(/* @vite-ignore */ nativeSource);
     const { createMediaSessionPlugin } = await import(/* @vite-ignore */ mediaSessionSource);
-    setTimeout(() => playlist.next(), 5);
+    scheduleTracked(() => playlist.next(), 5);
 
     const player = await createEmbedPlayer(
       document.createElement('div'),
