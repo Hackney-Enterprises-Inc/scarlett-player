@@ -71,18 +71,27 @@ if (failMatch && argv.some((arg) => arg.includes(failMatch))) {
 // this. STUB_AWS_HEAD_ETAG_VERSIONED answers every key by default; the two
 // STUB_AWS_HEAD_ETAG_LATEST* vars override the latest/ key of exactly one
 // endpoint (STUB_AWS_HEAD_ETAG_LATEST_FOR_ENDPOINT) so one target can mismatch
-// while the other still matches.
+// while the other still matches. The two STUB_AWS_HEAD_ETAG_*_NONE_FOR_ENDPOINT
+// vars make the matching key on one endpoint answer the way the real CLI does
+// when the object carries no ETag field: the literal text None, unquoted.
 if (argv[0] === 's3api' && argv[1] === 'head-object') {
   const keyIndex = argv.indexOf('--key');
   const endpointIndex = argv.indexOf('--endpoint-url');
   const key = keyIndex === -1 ? '' : argv[keyIndex + 1];
   const endpoint = endpointIndex === -1 ? '' : argv[endpointIndex + 1];
-  let etag = process.env.STUB_AWS_HEAD_ETAG_VERSIONED || 'etag-1-28-2-abc123';
-  const latestForEndpoint = process.env.STUB_AWS_HEAD_ETAG_LATEST_FOR_ENDPOINT;
-  if (latestForEndpoint && endpoint === latestForEndpoint && key.includes('/latest/')) {
-    etag = process.env.STUB_AWS_HEAD_ETAG_LATEST || 'etag-latest-other-release';
+  const noneForEndpoint = key.includes('/latest/')
+    ? process.env.STUB_AWS_HEAD_ETAG_LATEST_NONE_FOR_ENDPOINT
+    : process.env.STUB_AWS_HEAD_ETAG_VERSIONED_NONE_FOR_ENDPOINT;
+  if (noneForEndpoint && endpoint === noneForEndpoint) {
+    process.stdout.write('None\\n');
+  } else {
+    let etag = process.env.STUB_AWS_HEAD_ETAG_VERSIONED || 'etag-1-28-2-abc123';
+    const latestForEndpoint = process.env.STUB_AWS_HEAD_ETAG_LATEST_FOR_ENDPOINT;
+    if (latestForEndpoint && endpoint === latestForEndpoint && key.includes('/latest/')) {
+      etag = process.env.STUB_AWS_HEAD_ETAG_LATEST || 'etag-latest-other-release';
+    }
+    process.stdout.write('"' + etag + '"\\n');
   }
-  process.stdout.write('"' + etag + '"\\n');
 }
 
 process.exit(0);
@@ -664,6 +673,38 @@ describe('scripts/upload-cdn.sh per-target verify', () => {
     assert.doesNotMatch(res.stdout, /Done\. CDN URLs:/);
     assert.match(res.stderr, /could not read s3:\/\//);
     res.cleanup();
+  });
+
+  it('fails the publish with "returned no ETag" when a target v<version>/ HEAD has no ETag (the CLI prints None)', () => {
+    const res = runUpload({
+      env: {
+        ...ALL_ENV,
+        // Only STOR_DTW_01's v<version>/ key answers without an ETag field:
+        // `aws s3api head-object --query ETag --output text` prints the literal
+        // string `None` for an absent field, not an empty value.
+        STUB_AWS_HEAD_ETAG_VERSIONED_NONE_FOR_ENDPOINT: STOR_DTW_01_ENV.STOR_DTW_01_ENDPOINT,
+      },
+    });
+    assert.notEqual(res.status, 0, 'a missing ETag on the versioned HEAD must fail the publish');
+    assert.match(res.stderr, /returned no ETag/, 'the missing-ETag guard must catch the literal `None`, not treat it as an ETag');
+    assert.doesNotMatch(res.stderr, /is not v1\.28\.2/, '`None` is a missing field, never a real ETag mismatch');
+    assert.doesNotMatch(res.stdout, /Done\. CDN URLs:/);
+  });
+
+  it('fails the publish when both HEADs on a target lack an ETag (None == None must not pass vacuously)', () => {
+    const res = runUpload({
+      env: {
+        ...ALL_ENV,
+        // Both prefixes on STOR_DTW_01 answer without an ETag: before the fix
+        // these compared equal ("None" == "None") and the target passed the
+        // per-target verify without either object actually being checked.
+        STUB_AWS_HEAD_ETAG_VERSIONED_NONE_FOR_ENDPOINT: STOR_DTW_01_ENV.STOR_DTW_01_ENDPOINT,
+        STUB_AWS_HEAD_ETAG_LATEST_NONE_FOR_ENDPOINT: STOR_DTW_01_ENV.STOR_DTW_01_ENDPOINT,
+      },
+    });
+    assert.notEqual(res.status, 0, 'a target whose two HEADs both lack an ETag must not pass vacuously');
+    assert.match(res.stderr, /returned no ETag/);
+    assert.doesNotMatch(res.stdout, /Done\. CDN URLs:/);
   });
 });
 

@@ -257,11 +257,15 @@ head_etag() {
   fi
 
   # --output text prints the ETag quoted; drop a weak-validator prefix and the
-  # surrounding quotes, like etag() above.
+  # surrounding quotes, like etag() above. An absent ETag field is not an empty
+  # value: --query ETag --output text prints the literal string `None` for it,
+  # which must fail here too — otherwise two missing ETags compare equal and
+  # verify_target passes a target without either object being checked. A real
+  # ETag is a hex digest (optionally W/"..."-quoted), never the word None.
   output="${output#W/}"
   output="${output#\"}"
   output="${output%\"}"
-  if [ -z "$output" ]; then
+  if [ -z "$output" ] || [ "$output" = "None" ]; then
     echo "Error: ${label}: s3://${bucket}/${key} on ${endpoint} returned no ETag" >&2
     exit 1
   fi
