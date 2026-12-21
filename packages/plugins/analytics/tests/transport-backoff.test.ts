@@ -137,6 +137,14 @@ describe('transport rate limit, queue cap, backoff, circuit breaker, and destroy
 
     expect(fetchMock).toHaveBeenCalledTimes(6);
     expect(bodies().map((b) => b.seq)).toEqual(['pre-1', 'pre-2', 'end', 'post-1', 'post-2', 'post-3']);
+    expect(bodies().map((b) => b.event)).toEqual([
+      'playRequest',
+      'heartbeat',
+      'viewEnd',
+      'viewStart',
+      'playRequest',
+      'heartbeat',
+    ]);
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -170,6 +178,7 @@ describe('transport rate limit, queue cap, backoff, circuit breaker, and destroy
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(bodies().map((b) => b.seq)).toEqual(['final', 'resume']);
+    expect(bodies().map((b) => b.event)).toEqual(['viewEnd', 'viewStart']);
     expect(vi.getTimerCount()).toBe(0);
   });
 
