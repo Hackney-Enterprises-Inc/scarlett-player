@@ -73,6 +73,14 @@ export function createTransport(
   let halfOpenInFlight = false;
   let batchDueAt = 0;
   let destroyed = false;
+  /**
+   * Incremented each time an unload payload is issued. A post captures the
+   * generation when accepted; a dispatch deferred past a LATER unload is
+   * suppressed (no beacon follows a view's unload). A post accepted after the
+   * unload - a bfcache-restored or cancelled-unload page's new view on this same
+   * transport - captures the current generation and dispatches normally.
+   */
+  let unloadGeneration = 0;
 
   const bytes = (body: string) => new TextEncoder().encode(body).length;
   // Events are snapshotted as JSON when accepted, so a caller mutating a
@@ -267,7 +275,16 @@ export function createTransport(
    * @param wasHalfOpenProbe - Whether this request is the single half-open probe.
    */
   function post(body: (sentAt: number) => string, wasHalfOpenProbe: boolean): void {
+    const acceptedAtUnloadGeneration = unloadGeneration;
     const dispatch = (extra: Record<string, string>) => {
+      if (unloadGeneration !== acceptedAtUnloadGeneration) {
+        // An unload was issued after this post was accepted: a post deferred on
+        // headers() must not reach the wire after it (no beacon follows a view's
+        // unload). A post accepted after the unload (a resumed page's new view on
+        // this transport) captured the current generation and dispatches normally.
+        if (wasHalfOpenProbe) halfOpenInFlight = false;
+        return;
+      }
       if (blocked()) {
         if (wasHalfOpenProbe) halfOpenInFlight = false;
         return;
@@ -368,6 +385,7 @@ export function createTransport(
    */
   function unload(body: (sentAt: number) => string): void {
     if (destroyed || blocked()) return;
+    unloadGeneration += 1;
     if (typeof navigator !== 'undefined' && navigator.sendBeacon) {
       let url = config.beaconUrl;
       if (config.apiKey && isHttpsUrl(config.beaconUrl)) {
@@ -564,7 +582,10 @@ export function createTransport(
   }
 
   /**
-   * Unload the pending queue and final payload, splitting before 60,000 bytes.
+   * Send the final payload on the unload transport. Batched mode drains the
+   * pending queue and the payload as bounded units, splitting before 60,000
+   * bytes; unbatched mode discards the pending queue and the drain timer and
+   * sends only the final payload.
    *
    * @param payload - Final event payload to transport.
    */
@@ -581,6 +602,8 @@ export function createTransport(
     }
     const json = safeStringify(payload);
     if (!enabled) {
+      clearTimer();
+      queue.length = 0;
       unload(singleBody(json));
       return;
     }
