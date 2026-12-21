@@ -66,6 +66,25 @@ if (failMatch && argv.some((arg) => arg.includes(failMatch))) {
   process.exit(1);
 }
 
+// aws s3api head-object --query ETag --output text prints the quoted ETag,
+// newline terminated; the per-target verify reads v<version>/ and latest/ from
+// this. STUB_AWS_HEAD_ETAG_VERSIONED answers every key by default; the two
+// STUB_AWS_HEAD_ETAG_LATEST* vars override the latest/ key of exactly one
+// endpoint (STUB_AWS_HEAD_ETAG_LATEST_FOR_ENDPOINT) so one target can mismatch
+// while the other still matches.
+if (argv[0] === 's3api' && argv[1] === 'head-object') {
+  const keyIndex = argv.indexOf('--key');
+  const endpointIndex = argv.indexOf('--endpoint-url');
+  const key = keyIndex === -1 ? '' : argv[keyIndex + 1];
+  const endpoint = endpointIndex === -1 ? '' : argv[endpointIndex + 1];
+  let etag = process.env.STUB_AWS_HEAD_ETAG_VERSIONED || 'etag-1-28-2-abc123';
+  const latestForEndpoint = process.env.STUB_AWS_HEAD_ETAG_LATEST_FOR_ENDPOINT;
+  if (latestForEndpoint && endpoint === latestForEndpoint && key.includes('/latest/')) {
+    etag = process.env.STUB_AWS_HEAD_ETAG_LATEST || 'etag-latest-other-release';
+  }
+  process.stdout.write('"' + etag + '"\\n');
+}
+
 process.exit(0);
 `;
 
@@ -128,7 +147,7 @@ if (process.argv.slice(2).includes('-d')) {
   process.stdout.write(fs.mkdtempSync(path.join(base, 'verify-')) + '\\n');
 } else {
   // mktemp without -d: a unique empty regular file (mode 0o600), like the
-  // private AWS_CONFIG_FILE the script creates for STOR_DTW_01.
+  // private AWS_CONFIG_FILE the script creates for each target.
   const dir = fs.mkdtempSync(path.join(base, 'stor-aws-cfg-'));
   const file = path.join(dir, 'aws-config');
   fs.writeFileSync(file, '', { mode: 0o600 });
@@ -353,10 +372,15 @@ describe('scripts/upload-cdn.sh dual-target upload', () => {
       { name: 'iframe.html', contentType: 'text/html' },
     ];
 
-    // 5 artifacts * 2 targets * 2 prefixes (v<VERSION> and latest) = 20 aws s3 cp calls.
-    assert.equal(res.awsCalls.length, expectedArtifacts.length * 4);
+    // 5 artifacts * 2 targets * 2 prefixes (v<VERSION> and latest) = 20 aws
+    // s3 cp calls, plus 4 head-object calls from the per-target verify
+    // (2 prefixes * 2 targets) run after the uploads.
+    const cpCalls = res.awsCalls.filter((c) => c.argv[0] === 's3' && c.argv[1] === 'cp');
+    const headCalls = res.awsCalls.filter((c) => c.argv[0] === 's3api' && c.argv[1] === 'head-object');
+    assert.equal(cpCalls.length, expectedArtifacts.length * 4);
+    assert.equal(headCalls.length, 4);
 
-    for (const call of res.awsCalls) {
+    for (const call of cpCalls) {
       assert.deepEqual(call.argv.slice(0, 3), ['s3', 'cp', call.argv[2]]);
       assert.ok(call.argv.includes('--only-show-errors'), 'must pass --only-show-errors');
       assert.ok(
@@ -391,6 +415,7 @@ describe('scripts/upload-cdn.sh dual-target upload', () => {
     ];
 
     let storConfigPath = null;
+    let b2ConfigPath = null;
     for (const target of targets) {
       const targetCalls = res.awsCalls.filter((c) => c.argv[3]?.startsWith(`s3://${target.bucket}/`));
       assert.equal(targetCalls.length, expectedArtifacts.length * 2, `expected 10 calls for ${target.label}`);
@@ -416,9 +441,15 @@ describe('scripts/upload-cdn.sh dual-target upload', () => {
           assert.match(call.awsConfigContent, /s3 =/);
           assert.match(call.awsConfigContent, /addressing_style = path/);
         } else {
-          // B2 must see neither AWS_CONFIG_FILE nor AWS_PROFILE, ambient or not.
-          assert.equal(call.awsEnv.AWS_CONFIG_FILE, undefined);
-          assert.equal(call.awsEnv.AWS_PROFILE, undefined);
+          // B2: private minimal config + default profile. The file needs no
+          // addressing_style (B2 has wildcard DNS); it exists so the ambient
+          // ~/.aws/config profile can never leak into the calls.
+          assert.equal(call.awsEnv.AWS_PROFILE, 'default');
+          assert.ok(call.awsEnv.AWS_CONFIG_FILE, 'B2 calls must pass a private AWS_CONFIG_FILE');
+          assert.notEqual(call.awsEnv.AWS_CONFIG_FILE, '/nonexistent/ambient-aws-config');
+          assert.match(call.awsConfigContent, /\[default\]/);
+          assert.doesNotMatch(call.awsConfigContent, /addressing_style|role_arn/);
+          b2ConfigPath = call.awsEnv.AWS_CONFIG_FILE;
         }
       }
 
@@ -438,9 +469,11 @@ describe('scripts/upload-cdn.sh dual-target upload', () => {
       }
     }
 
-    // The private AWS config file is removed when the script exits.
+    // The private AWS config files are removed when the script exits.
     assert.ok(storConfigPath, 'expected at least one STOR_DTW_01 call carrying AWS_CONFIG_FILE');
     assert.ok(!existsSync(storConfigPath), 'the private AWS_CONFIG_FILE must not survive script exit');
+    assert.ok(b2ConfigPath, 'expected at least one B2 call carrying AWS_CONFIG_FILE');
+    assert.ok(!existsSync(b2ConfigPath), 'the private B2 AWS_CONFIG_FILE must not survive script exit');
     res.cleanup();
   });
 });
@@ -482,6 +515,169 @@ describe('scripts/upload-cdn.sh fail-closed on target upload errors', () => {
   });
 });
 
+describe('scripts/upload-cdn.sh private AWS config for B2', () => {
+  it('gives every B2 aws call a private AWS_CONFIG_FILE so an ambient profile cannot leak', () => {
+    const ambientConfig = '/nonexistent/ambient-aws-config';
+    const res = runUpload({
+      env: {
+        ...ALL_ENV,
+        // Ambient developer-shell AWS settings must never reach B2 calls: the
+        // global unset clears only env vars, so without a private config file
+        // the AWS CLI falls back to its default config location.
+        AWS_PROFILE: 'ambient-dev-profile',
+        AWS_CONFIG_FILE: ambientConfig,
+        AWS_DEFAULT_PROFILE: 'ambient-default-profile',
+        AWS_SESSION_TOKEN: 'ambient-sts-session-token',
+        AWS_SECURITY_TOKEN: 'ambient-legacy-security-token',
+      },
+      cleanup: false,
+    });
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}: ${res.stderr}`);
+
+    const b2Calls = res.awsCalls.filter((c) => c.argv[3]?.startsWith(`s3://${B2_ENV.B2_BUCKET}/`));
+    assert.ok(b2Calls.length > 0, 'expected B2 upload calls');
+
+    let b2ConfigPath = null;
+    for (const call of b2Calls) {
+      assert.ok(
+        call.awsEnv.AWS_CONFIG_FILE,
+        'B2 calls must pass a private AWS_CONFIG_FILE (the ambient profile would otherwise leak in)',
+      );
+      assert.notEqual(
+        call.awsEnv.AWS_CONFIG_FILE,
+        ambientConfig,
+        'the ambient AWS_CONFIG_FILE must never reach a B2 call',
+      );
+      assert.equal(call.awsEnv.AWS_PROFILE, 'default');
+      assert.equal(call.awsEnv.AWS_DEFAULT_PROFILE, undefined);
+      assert.equal(call.awsEnv.AWS_SESSION_TOKEN, undefined);
+      assert.equal(call.awsEnv.AWS_SECURITY_TOKEN, undefined);
+      assert.notEqual(
+        call.awsConfigContent,
+        null,
+        'the private config must be a real file the aws stub could read',
+      );
+      assert.match(call.awsConfigContent, /\[default\]/);
+      b2ConfigPath = call.awsEnv.AWS_CONFIG_FILE;
+    }
+
+    assert.ok(b2ConfigPath, 'expected at least one B2 call carrying AWS_CONFIG_FILE');
+    assert.ok(!existsSync(b2ConfigPath), 'the private B2 AWS_CONFIG_FILE must not survive script exit');
+    res.cleanup();
+  });
+});
+
+describe('scripts/upload-cdn.sh per-target verify', () => {
+  it('heads both prefixes directly on each target endpoint with that target credentials and private config', () => {
+    const res = runUpload({ env: { ...ALL_ENV }, cleanup: false });
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}: ${res.stderr}`);
+
+    const headCalls = res.awsCalls.filter((c) => c.argv[0] === 's3api' && c.argv[1] === 'head-object');
+    const expectedKeys = [
+      `scarlett-player/v${VERSION}/embed.umd.cjs`,
+      'scarlett-player/latest/embed.umd.cjs',
+    ].sort();
+
+    const targets = [
+      {
+        label: 'B2',
+        endpoint: B2_ENV.B2_ENDPOINT,
+        region: B2_ENV.B2_REGION,
+        accessKey: B2_ENV.B2_ACCESS_KEY,
+        secretKey: B2_ENV.B2_SECRET_KEY,
+        otherAccessKey: STOR_DTW_01_ENV.STOR_DTW_01_ACCESS_KEY,
+      },
+      {
+        label: 'STOR_DTW_01',
+        endpoint: STOR_DTW_01_ENV.STOR_DTW_01_ENDPOINT,
+        region: STOR_DTW_01_ENV.STOR_DTW_01_REGION,
+        accessKey: STOR_DTW_01_ENV.STOR_DTW_01_ACCESS_KEY,
+        secretKey: STOR_DTW_01_ENV.STOR_DTW_01_SECRET_KEY,
+        otherAccessKey: B2_ENV.B2_ACCESS_KEY,
+      },
+    ];
+
+    for (const target of targets) {
+      const forTarget = headCalls.filter((c) => flagValue(c.argv, '--endpoint-url') === target.endpoint);
+      assert.equal(
+        forTarget.length,
+        2,
+        `expected head-object on ${target.label}'s own endpoint for both prefixes, got ${forTarget.length}`,
+      );
+      assert.deepEqual(
+        forTarget.map((c) => flagValue(c.argv, '--key')).sort(),
+        expectedKeys,
+        `expected v${VERSION}/ and latest/ keys on ${target.label}`,
+      );
+      for (const call of forTarget) {
+        assert.equal(flagValue(call.argv, '--query'), 'ETag');
+        assert.equal(flagValue(call.argv, '--output'), 'text');
+        assert.equal(call.awsEnv.AWS_ACCESS_KEY_ID, target.accessKey);
+        assert.equal(call.awsEnv.AWS_SECRET_ACCESS_KEY, target.secretKey);
+        assert.equal(call.awsEnv.AWS_DEFAULT_REGION, target.region);
+        assert.notEqual(call.awsEnv.AWS_ACCESS_KEY_ID, target.otherAccessKey);
+        assert.ok(call.awsEnv.AWS_CONFIG_FILE, `${target.label} head-object must carry a private AWS_CONFIG_FILE`);
+        assert.notEqual(call.awsEnv.AWS_CONFIG_FILE, '/nonexistent/ambient-aws-config');
+        assert.equal(call.awsEnv.AWS_SESSION_TOKEN, undefined);
+      }
+    }
+    assert.equal(headCalls.length, 4, 'expected exactly two head-object calls per target');
+    res.cleanup();
+  });
+
+  it('fails the publish when one target latest/ ETag does not match its versioned ETag', () => {
+    const res = runUpload({
+      env: {
+        ...ALL_ENV,
+        // Only the STOR_DTW_01 endpoint's latest/ key answers with a stale
+        // ETag: B2 must be checked first and pass, then STOR_DTW_01 must fail.
+        STUB_AWS_HEAD_ETAG_LATEST_FOR_ENDPOINT: STOR_DTW_01_ENV.STOR_DTW_01_ENDPOINT,
+        STUB_AWS_HEAD_ETAG_LATEST: 'etag-latest-from-another-release',
+      },
+      cleanup: false,
+    });
+    assert.notEqual(res.status, 0, 'a latest/ ETag mismatch on one target must fail the publish');
+    assert.doesNotMatch(res.stdout, /Done\. CDN URLs:/);
+    assert.match(res.stderr, /latest\/embed\.umd\.cjs is not v1\.28\.2/);
+    assert.ok(
+      res.stderr.includes(STOR_DTW_01_ENV.STOR_DTW_01_ENDPOINT),
+      'the mismatch error must name the failing target endpoint',
+    );
+
+    const headCalls = res.awsCalls.filter((c) => c.argv[0] === 's3api' && c.argv[1] === 'head-object');
+    const b2Head = headCalls.filter((c) => flagValue(c.argv, '--endpoint-url') === B2_ENV.B2_ENDPOINT);
+    const storHead = headCalls.filter((c) => flagValue(c.argv, '--endpoint-url') === STOR_DTW_01_ENV.STOR_DTW_01_ENDPOINT);
+    assert.equal(b2Head.length, 2, 'expected B2 to be verified (and pass) before the STOR_DTW_01 mismatch');
+    assert.equal(storHead.length, 2, 'expected STOR_DTW_01 to be verified directly too');
+    res.cleanup();
+  });
+
+  it('fails the publish when head-object cannot read the object on a target', () => {
+    const res = runUpload({
+      env: {
+        ...ALL_ENV,
+        STUB_AWS_FAIL_MATCH: 'head-object',
+      },
+      cleanup: false,
+    });
+    assert.notEqual(res.status, 0, 'a failed head-object must fail the publish');
+    assert.doesNotMatch(res.stdout, /Done\. CDN URLs:/);
+    assert.match(res.stderr, /could not read s3:\/\//);
+    res.cleanup();
+  });
+});
+
+describe('scripts/upload-cdn.sh SKIP_VERIFY=1 mode', () => {
+  it('uploads without any verification at all: zero head-object and zero curl calls', () => {
+    const res = runUpload({ env: { ...ALL_ENV, SKIP_VERIFY: '1' } });
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}: ${res.stderr}`);
+    const headCalls = res.awsCalls.filter((c) => c.argv[0] === 's3api');
+    assert.equal(headCalls.length, 0, 'SKIP_VERIFY=1 means uploads without the check: no per-target verify either');
+    assert.equal(res.curlCalls.length, 0, 'SKIP_VERIFY=1 must make no curl calls');
+    assert.match(res.stdout, /Done\. CDN URLs:/);
+  });
+});
+
 describe('scripts/upload-cdn.sh VERIFY_ONLY=1 mode', () => {
   it('succeeds without B2_* or STOR_DTW_01_* secrets, makes zero aws calls, and verifies CDN URLs via curl', () => {
     const cdnBase = 'https://cdn.example.test/scarlett-player';
@@ -498,6 +694,29 @@ describe('scripts/upload-cdn.sh VERIFY_ONLY=1 mode', () => {
     assert.equal(res.curlCalls[0].url, `${cdnBase}/v${VERSION}/embed.umd.cjs`);
     assert.match(res.curlCalls[1].url, new RegExp(`^${cdnBase}/latest/embed\\.umd\\.cjs\\?verify=`));
     assert.equal(res.curlCalls[2].url, `${cdnBase}/latest/embed.umd.cjs`);
+    assert.match(res.stdout, /Verified\. CDN URLs:/);
+  });
+
+  it('stays zero-AWS even with credentials and an ambient AWS config present (the per-target verify never runs here)', () => {
+    const cdnBase = 'https://cdn.example.test/scarlett-player';
+    const res = runUpload({
+      env: {
+        VERIFY_ONLY: '1',
+        CDN_BASE: cdnBase,
+        ...ALL_ENV,
+        AWS_CONFIG_FILE: '/nonexistent/ambient-aws-config',
+        AWS_PROFILE: 'ambient-dev-profile',
+        AWS_SESSION_TOKEN: 'ambient-sts-session-token',
+      },
+    });
+
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}: ${res.stderr}`);
+    assert.equal(
+      res.awsCalls.length,
+      0,
+      'VERIFY_ONLY must stay credential-free: the per-target head-object verify must not run in this mode',
+    );
+    assert.equal(res.curlCalls.length, 3);
     assert.match(res.stdout, /Verified\. CDN URLs:/);
   });
 });

@@ -61,7 +61,8 @@ VERSION="${1:-$(node -p "require('./packages/embed/package.json').version")}"
 # MISS`, `age: 0`, and the same ETag as v1.16.1/embed.umd.cjs). The versioned
 # path has never been requested before its release, so its first fetch is an
 # origin fetch too. A single-part S3 upload returns a consistent ETag for
-# identical bytes, and upload() writes both copies from the same file, so equal
+# identical bytes, and upload() writes four copies of each artifact from the
+# same file (two targets x two prefixes: v<version>/ and latest/), so equal
 # ETags prove latest/ at the origin is the file just uploaded; the version
 # string in the versioned body proves that file is this release.
 #
@@ -69,18 +70,22 @@ VERSION="${1:-$(node -p "require('./packages/embed/package.json').version")}"
 # the same response.
 verify_dir=""
 stor_aws_config=""
+b2_aws_config=""
 
-# Unified cleanup. Both temp paths start empty and are only set when the mode
-# that creates them runs, so VERIFY_ONLY=1 (no stor_aws_config) and SKIP_VERIFY=1
-# (no verify_dir) both clean up whatever exists. The `if` guards (never
-# `[ -n ... ] && rm ...`) matter: a false `&&` as the last statement of an EXIT
-# trap would flip a successful exit code to 1.
+# Unified cleanup. All three temp paths start empty and are only set when the
+# mode that creates them runs, so VERIFY_ONLY=1 (no private AWS configs) and
+# SKIP_VERIFY=1 (no verify_dir) both clean up whatever exists. The `if` guards
+# (never `[ -n ... ] && rm ...`) matter: a false `&&` as the last statement of
+# an EXIT trap would flip a successful exit code to 1.
 cleanup() {
   if [ -n "$verify_dir" ]; then
     rm -rf "$verify_dir"
   fi
   if [ -n "$stor_aws_config" ]; then
     rm -f "$stor_aws_config"
+  fi
+  if [ -n "$b2_aws_config" ]; then
+    rm -f "$b2_aws_config"
   fi
 }
 trap cleanup EXIT
@@ -216,6 +221,102 @@ verify() {
   echo "          ${edge_state}"
 }
 
+# head_etag <label> <config_file> <access_key> <secret_key> <region>
+#           <endpoint> <bucket> <key>: HEAD one object on ONE target's own
+# endpoint with that target's credentials and private config, printing its
+# ETag the way `aws s3api head-object --query ETag --output text` does
+# (quoted). The CLI's own stderr flows straight through; any failure exits the
+# script with a message naming the target and key, because without this HEAD
+# the target cannot be proven at all.
+head_etag() {
+  local label="$1"
+  local config_file="$2"
+  local access_key="$3"
+  local secret_key="$4"
+  local region="$5"
+  local endpoint="$6"
+  local bucket="$7"
+  local key="$8"
+  local output
+
+  if ! output=$(AWS_CONFIG_FILE="$config_file" \
+    AWS_PROFILE="default" \
+    AWS_PAGER="" \
+    AWS_ACCESS_KEY_ID="$access_key" \
+    AWS_SECRET_ACCESS_KEY="$secret_key" \
+    AWS_DEFAULT_REGION="$region" \
+    aws s3api head-object \
+      --bucket "$bucket" \
+      --key "$key" \
+      --endpoint-url "$endpoint" \
+      --query ETag \
+      --output text); then
+    echo "Error: ${label}: could not read s3://${bucket}/${key} from ${endpoint}" >&2
+    echo "The per-target verify heads each target directly; it cannot prove ${label} without this HEAD." >&2
+    exit 1
+  fi
+
+  # --output text prints the ETag quoted; drop a weak-validator prefix and the
+  # surrounding quotes, like etag() above.
+  output="${output#W/}"
+  output="${output#\"}"
+  output="${output%\"}"
+  if [ -z "$output" ]; then
+    echo "Error: ${label}: s3://${bucket}/${key} on ${endpoint} returned no ETag" >&2
+    exit 1
+  fi
+  printf '%s' "$output"
+}
+
+# verify_target <label> <access_key> <secret_key> <region> <endpoint> <bucket>
+#               <config_file>: compare the v<version>/ and latest/ ETags of
+# this release's reference artifact (embed.umd.cjs, the same file verify()
+# checks through the CDN) on this ONE target's own endpoint. This is the direct
+# check verify() cannot make: verify() only fetches via CDN_BASE, and Bunny
+# fronts SeaweedFS, so a wrong-but-writable B2_BUCKET used to pass the whole
+# publish (card 128, comment 3258) without ever being looked at.
+#
+# Same assumption verify() relies on: a single-part upload of identical bytes
+# yields an equal ETag, so equal ETags prove this target's latest/ is the file
+# this publish wrote; a mismatch fails the publish with both ETags quoted.
+#
+# Residual gap (accepted alternative, card 128): an ETag comparison inside a
+# misconfigured writable bucket still passes — both keys would be wrong the
+# same way — and only these two keys are probed, so head-object permission on
+# the remaining artifacts is unverified. Detecting a wrong bucket needs an
+# out-of-band canary and full permission coverage needs a permissions matrix;
+# both out of scope here.
+verify_target() {
+  local label="$1"
+  local access_key="$2"
+  local secret_key="$3"
+  local region="$4"
+  local endpoint="$5"
+  local bucket="$6"
+  local config_file="$7"
+  local versioned_key="scarlett-player/v${VERSION}/embed.umd.cjs"
+  local latest_key="scarlett-player/latest/embed.umd.cjs"
+  local versioned_etag
+  local latest_etag
+
+  if ! versioned_etag=$(head_etag "$label" "$config_file" "$access_key" "$secret_key" "$region" "$endpoint" "$bucket" "$versioned_key"); then
+    exit 1
+  fi
+  if ! latest_etag=$(head_etag "$label" "$config_file" "$access_key" "$secret_key" "$region" "$endpoint" "$bucket" "$latest_key"); then
+    exit 1
+  fi
+
+  echo "  ${label}: ${versioned_key} ETag ${versioned_etag}, ${latest_key} ETag ${latest_etag}"
+
+  if [ "$versioned_etag" != "$latest_etag" ]; then
+    echo "Error: ${label} (${endpoint}): latest/embed.umd.cjs is not v${VERSION}" >&2
+    echo "  s3://${bucket}/${versioned_key} ETag: ${versioned_etag}" >&2
+    echo "  s3://${bucket}/${latest_key} ETag: ${latest_etag}" >&2
+    echo "The latest/ upload did not land on ${label}, or a later release has replaced it." >&2
+    exit 1
+  fi
+}
+
 done_message() {
   echo ""
   echo "$1 CDN URLs:"
@@ -278,13 +379,27 @@ stor_aws_config=$(mktemp)
 chmod 600 "$stor_aws_config"
 printf '[default]\ns3 =\n    addressing_style = path\n' > "$stor_aws_config"
 
+# Backblaze B2's S3-compatible endpoint has wildcard DNS, so it needs no
+# addressing_style override — but it still needs a PRIVATE config file of its
+# own. Unsetting AWS_CONFIG_FILE (below) only clears the environment variable:
+# with no AWS_CONFIG_FILE the AWS CLI falls back to its default config
+# location, so an ambient [default] profile in ~/.aws/config — including a
+# role_arn — would leak into every B2 call (card 128, comment 3259). A minimal
+# [default] file blocks that fallback without configuring anything else. Like
+# stor_aws_config: created only on the upload path, VERIFY_ONLY=1 exits above.
+b2_aws_config=$(mktemp)
+chmod 600 "$b2_aws_config"
+printf '[default]\n' > "$b2_aws_config"
+
 # Both Backblaze B2 and SeaweedFS on stor-dtw-01 expose S3-compatible APIs.
 # Credentials and region are passed inline per `aws s3 cp` call in
 # upload_target() rather than exported globally so the two targets remain
 # isolated and neither target's credentials leak into the other's calls.
-# AWS_PROFILE, AWS_DEFAULT_PROFILE and AWS_CONFIG_FILE are unset too, so an
-# ambient profile or config file in a developer's shell never leaks into B2 or
-# STOR_DTW_01 uploads (STOR_DTW_01 gets its own private config inline instead).
+# AWS_PROFILE, AWS_DEFAULT_PROFILE and AWS_CONFIG_FILE are unset too, and then
+# BOTH targets run with the private AWS_CONFIG_FILE created above: the unset
+# clears only environment variables, and without AWS_CONFIG_FILE the AWS CLI
+# would fall back to ~/.aws/config where an ambient [default] profile
+# (including a role_arn) could still leak into B2 or STOR_DTW_01 calls.
 # AWS_SESSION_TOKEN and AWS_SECURITY_TOKEN are unset as well so an active
 # ambient STS/SSO session never sends a session token alongside the target keys.
 unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_SECURITY_TOKEN AWS_DEFAULT_REGION AWS_PROFILE AWS_DEFAULT_PROFILE AWS_CONFIG_FILE
@@ -315,52 +430,37 @@ upload_target() {
   local src="$6"
   local dest="$7"
   local content_type="$8"
-  local aws_config_file="${9:-}"
+  local aws_config_file="${9:?upload_target requires a private AWS_CONFIG_FILE}"
   local base_path="s3://${bucket}/scarlett-player"
 
-  if [ -n "$aws_config_file" ]; then
-    # STOR_DTW_01: path-style addressing forced through the private AWS config.
-    AWS_CONFIG_FILE="$aws_config_file" \
-    AWS_PROFILE="default" \
-    AWS_ACCESS_KEY_ID="$access_key" \
-    AWS_SECRET_ACCESS_KEY="$secret_key" \
-    AWS_DEFAULT_REGION="$region" \
-    aws s3 cp "$src" "${base_path}/v${VERSION}/${dest}" \
-      --endpoint-url "${endpoint}" \
-      --content-type "${content_type}" \
-      --cache-control "public, max-age=31536000, immutable" \
-      --only-show-errors
+  # Every call carries the target's PRIVATE AWS_CONFIG_FILE and the default
+  # profile inside it. STOR_DTW_01's file forces path-style addressing (its
+  # endpoint has no wildcard DNS); B2's minimal [default] file configures
+  # nothing (its endpoint has wildcard DNS) and exists purely to stop the AWS
+  # CLI falling back to ~/.aws/config — the environment unset above clears
+  # AWS_CONFIG_FILE only as a variable, and an unset variable means the CLI
+  # reads the developer's own config file.
+  AWS_CONFIG_FILE="$aws_config_file" \
+  AWS_PROFILE="default" \
+  AWS_ACCESS_KEY_ID="$access_key" \
+  AWS_SECRET_ACCESS_KEY="$secret_key" \
+  AWS_DEFAULT_REGION="$region" \
+  aws s3 cp "$src" "${base_path}/v${VERSION}/${dest}" \
+    --endpoint-url "${endpoint}" \
+    --content-type "${content_type}" \
+    --cache-control "public, max-age=31536000, immutable" \
+    --only-show-errors
 
-    AWS_CONFIG_FILE="$aws_config_file" \
-    AWS_PROFILE="default" \
-    AWS_ACCESS_KEY_ID="$access_key" \
-    AWS_SECRET_ACCESS_KEY="$secret_key" \
-    AWS_DEFAULT_REGION="$region" \
-    aws s3 cp "$src" "${base_path}/latest/${dest}" \
-      --endpoint-url "${endpoint}" \
-      --content-type "${content_type}" \
-      --cache-control "public, max-age=3600" \
-      --only-show-errors
-  else
-    # B2: no AWS_CONFIG_FILE or AWS_PROFILE, just the inline credentials.
-    AWS_ACCESS_KEY_ID="$access_key" \
-    AWS_SECRET_ACCESS_KEY="$secret_key" \
-    AWS_DEFAULT_REGION="$region" \
-    aws s3 cp "$src" "${base_path}/v${VERSION}/${dest}" \
-      --endpoint-url "${endpoint}" \
-      --content-type "${content_type}" \
-      --cache-control "public, max-age=31536000, immutable" \
-      --only-show-errors
-
-    AWS_ACCESS_KEY_ID="$access_key" \
-    AWS_SECRET_ACCESS_KEY="$secret_key" \
-    AWS_DEFAULT_REGION="$region" \
-    aws s3 cp "$src" "${base_path}/latest/${dest}" \
-      --endpoint-url "${endpoint}" \
-      --content-type "${content_type}" \
-      --cache-control "public, max-age=3600" \
-      --only-show-errors
-  fi
+  AWS_CONFIG_FILE="$aws_config_file" \
+  AWS_PROFILE="default" \
+  AWS_ACCESS_KEY_ID="$access_key" \
+  AWS_SECRET_ACCESS_KEY="$secret_key" \
+  AWS_DEFAULT_REGION="$region" \
+  aws s3 cp "$src" "${base_path}/latest/${dest}" \
+    --endpoint-url "${endpoint}" \
+    --content-type "${content_type}" \
+    --cache-control "public, max-age=3600" \
+    --only-show-errors
 }
 
 # Write each file twice per target (Backblaze B2 and SeaweedFS on stor-dtw-01):
@@ -385,7 +485,8 @@ upload() {
     "$B2_BUCKET" \
     "$src" \
     "$dest" \
-    "$content_type"
+    "$content_type" \
+    "$b2_aws_config"
 
   upload_target \
     "$STOR_DTW_01_ACCESS_KEY" \
@@ -449,7 +550,29 @@ fi
 # iframe embed page
 upload "packages/embed/iframe.html" "iframe.html" "text/html"
 
+# VERIFY_ONLY=1 exits above (before credentials and before the private configs
+# exist), so this block — and the aws calls below — run only on the
+# credentialed path. SKIP_VERIFY=1 skips the per-target check as well as the
+# CDN check: it means "uploads without the check", unchanged.
 if [ "$SKIP_VERIFY" != "1" ]; then
+  echo ""
+  echo "Verifying each storage target's own endpoint (aws s3api head-object)..."
+  verify_target \
+    "b2" \
+    "$B2_ACCESS_KEY" \
+    "$B2_SECRET_KEY" \
+    "$B2_REGION" \
+    "$B2_ENDPOINT" \
+    "$B2_BUCKET" \
+    "$b2_aws_config"
+  verify_target \
+    "stor-dtw-01" \
+    "$STOR_DTW_01_ACCESS_KEY" \
+    "$STOR_DTW_01_SECRET_KEY" \
+    "$STOR_DTW_01_REGION" \
+    "$STOR_DTW_01_ENDPOINT" \
+    "$STOR_DTW_01_BUCKET" \
+    "$stor_aws_config"
   verify
 fi
 

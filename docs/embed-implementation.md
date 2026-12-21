@@ -287,11 +287,26 @@ retried with "Re-run failed jobs". A local publish is the same script:
 doppler run -- ./scripts/upload-cdn.sh 1.11.1
 ```
 
-The script ends by checking the CDN against the origin: the versioned file
-must carry the version, and a cache-busted `latest/` must have the same ETag.
-The edge's own copy of `latest/` is reported but never failed on, because it
-is written with a one-hour `max-age` and turns over on its own. The same
-check runs on its own, without credentials, for any published version:
+The script ends by checking what it wrote, in two steps. First each storage
+target's own endpoint is queried directly (`aws s3api head-object`): the
+`v<version>/` and `latest/` copies of `embed.umd.cjs` on Backblaze B2 and on
+stor-dtw-01 must carry the same ETag, so a publish that reached only one
+target — or missed `latest/` on one of them — fails instead of passing behind
+the CDN. Then the CDN is checked against the origin: the versioned file must
+carry the version, and a cache-busted `latest/` must have the same ETag. The
+edge's own copy of `latest/` is reported but never failed on, because it is
+written with a one-hour `max-age` and turns over on its own.
+
+Two gaps remain by design: comparing two ETags inside the same bucket cannot
+catch a wrong-but-writable bucket (both keys would be wrong the same way), and
+the per-target check probes only those two keys, so head-object permission on
+the other artifacts stays unverified. Both are stated in the script's
+comments.
+
+The CDN check also runs on its own, without credentials, for any published
+version — `VERIFY_ONLY=1` exits before the credential handling and never
+touches the storage APIs, so the per-target `head-object` calls are skipped
+along with it:
 
 ```bash
 VERIFY_ONLY=1 ./scripts/upload-cdn.sh 1.16.1
