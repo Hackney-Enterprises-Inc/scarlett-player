@@ -182,6 +182,117 @@ describe('transport rate limit, queue cap, backoff, circuit breaker, and destroy
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('keeps a batched in-flight envelope exactly once when sendUnload races its headers', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'test' });
+    let resolveHeaders!: (h: Record<string, string>) => void;
+    const pendingHeaders = new Promise<Record<string, string>>((resolve) => {
+      resolveHeaders = resolve;
+    });
+    const t = makeTransport({ batch: { maxEvents: 10 }, headers: () => pendingHeaders });
+
+    t.send(makePayload({ seq: 'pending' }));
+    t.flush();
+    await Promise.resolve(); // headers() consumed; the batched envelope is still headers-pending.
+    expect(fetchMock).toHaveBeenCalledTimes(0);
+
+    t.sendUnload(makePayload({ event: 'viewEnd', seq: 'final' }));
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(bodies().flatMap((body) => body.events.map((event: { seq: string }) => event.seq))).toEqual([
+      'pending',
+      'final',
+    ]);
+
+    resolveHeaders({ Authorization: 'Bearer token' });
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(bodies().flatMap((body) => body.events.map((event: { seq: string }) => event.seq))).toEqual([
+      'pending',
+      'final',
+    ]);
+  });
+
+  it('delivers an earlier viewEnd from a batched headers-pending envelope exactly once at unload', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'test' });
+    let resolveHeaders!: (h: Record<string, string>) => void;
+    const pendingHeaders = new Promise<Record<string, string>>((resolve) => {
+      resolveHeaders = resolve;
+    });
+    const t = makeTransport({ batch: { maxEvents: 10 }, headers: () => pendingHeaders });
+
+    t.send(makePayload({ event: 'viewEnd', seq: 'earlier-view' }));
+    await Promise.resolve(); // headers() consumed; the earlier view's viewEnd is still headers-pending.
+    expect(fetchMock).toHaveBeenCalledTimes(0);
+
+    t.sendUnload(makePayload({ event: 'viewEnd', seq: 'current-view' }));
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(bodies().flatMap((body) => body.events.map((event: { seq: string }) => event.seq))).toEqual([
+      'earlier-view',
+      'current-view',
+    ]);
+
+    resolveHeaders({ Authorization: 'Bearer token' });
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(bodies().flatMap((body) => body.events.map((event: { seq: string }) => event.seq))).toEqual([
+      'earlier-view',
+      'current-view',
+    ]);
+  });
+
+  it('keeps a permitted headers-pending batch when flushUnload is the no-final-viewEnd fallback', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'test' });
+    let resolveHeaders!: (h: Record<string, string>) => void;
+    const pendingHeaders = new Promise<Record<string, string>>((resolve) => {
+      resolveHeaders = resolve;
+    });
+    const t = makeTransport({ batch: { maxEvents: 10 }, headers: () => pendingHeaders });
+
+    t.send(makePayload({ seq: 'pending' }));
+    t.flush();
+    await Promise.resolve(); // headers() consumed; the batched envelope is still headers-pending.
+    t.send(makePayload({ seq: 'queued' }));
+
+    // This is the fallback used when beforeSend drops the final viewEnd: flush the
+    // queued unit without asserting a final unload generation.
+    t.flushUnload();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(bodies()[0]?.events.map((event: { seq: string }) => event.seq)).toEqual(['queued']);
+
+    resolveHeaders({ Authorization: 'Bearer token' });
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(bodies().flatMap((body) => body.events.map((event: { seq: string }) => event.seq))).toEqual([
+      'queued',
+      'pending',
+    ]);
+  });
+
+  it('does not duplicate a synchronously dispatched batched envelope during sendUnload', () => {
+    vi.stubGlobal('navigator', { userAgent: 'test' });
+    const t = makeTransport({ batch: { maxEvents: 10 } });
+
+    t.send(makePayload({ seq: 'already-on-wire' }));
+    t.flush();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(bodies()[0]?.events.map((event: { seq: string }) => event.seq)).toEqual(['already-on-wire']);
+
+    t.sendUnload(makePayload({ event: 'viewEnd', seq: 'final' }));
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(bodies().flatMap((body) => body.events.map((event: { seq: string }) => event.seq))).toEqual([
+      'already-on-wire',
+      'final',
+    ]);
+  });
+
   it('clamps backward clock jumps to >= 0 without NaN or runaway burst', async () => {
     let clock = 20_000;
     const t = makeTransport({}, () => false, { now: () => clock });
