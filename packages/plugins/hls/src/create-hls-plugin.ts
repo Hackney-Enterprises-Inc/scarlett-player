@@ -2064,6 +2064,7 @@ export function createHLSPluginWith(
       // re-checks after each synchronous notification it makes, because a
       // subscriber of that notification can replace this load mid-callback.
       cleanupHlsEvents = setupHlsEventHandlers(hls, api, {
+        isSessionCurrent: () => session === loadSession,
         onManifestParsed: (_levels, manifestData) => {
           if (session !== loadSession) return;
           // hls.js knows whether the manifest yielded video before a frame is

@@ -169,6 +169,10 @@ function segmentFromFragment(frag: unknown, ok: boolean): PlayerEventMap['media:
  * @param api - Plugin API
  * @param onLevelsReady - Callback when quality levels are available
  * @param onError - Callback for error handling
+ * @param callbacks.isSessionCurrent - Optional freshness check, asked after the
+ *   `qualities` write of a parsed manifest (subscribers run inline and may
+ *   replace the load). When it returns false, neither `quality:levels` is
+ *   emitted nor `onManifestParsed` called. Omitted means always current.
  */
 export function setupHlsEventHandlers(
   hls: HlsInstance,
@@ -187,6 +191,7 @@ export function setupHlsEventHandlers(
     getIsAutoQuality?: () => boolean;
     onAudioTracksUpdated?: (tracks: HlsAudioTrack[]) => void;
     onAudioTrackSwitched?: (index: number) => void;
+    isSessionCurrent?: () => boolean;
   }
 ): () => void {
   const handlers: Array<{ event: string; handler: (...args: any[]) => void }> = [];
@@ -211,6 +216,9 @@ export function setupHlsEventHandlers(
     }));
 
     api.setState('qualities', levels);
+
+    // A `qualities` subscriber may have replaced this load
+    if (callbacks.isSessionCurrent?.() === false) return;
 
     // Emit quality levels event
     api.emit('quality:levels', {
