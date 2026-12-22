@@ -81,14 +81,21 @@ export function createTransport(
   let batchDueAt = 0;
   let destroyed = false;
   /**
-   * Incremented only when `sendUnload()` issues a real final viewEnd. An
-   * unbatched post captures the generation when accepted and is suppressed if
-   * its dispatch is deferred past a later final unload. A post accepted after
-   * the unload - a bfcache-restored or cancelled-unload page's new view on this
-   * same transport - captures the current generation and dispatches normally.
+   * Raised by any `sendUnload()` call that reaches the send, not only a
+   * final viewEnd: once the guards pass (not destroyed/blocked, no
+   * `customBeacon`, circuit not open) the generation increments
+   * unconditionally, including for non-viewEnd payloads such as
+   * `finalizeView(false)`'s held trailing seek arriving via `emitUnload` ->
+   * `sendUnloadBeacon('seeking')`. An unbatched post captures the generation
+   * when accepted and is suppressed if its dispatch is deferred past a later
+   * unload; if `beforeSend` then drops the viewEnd, earlier unbatched posts
+   * still waiting on headers are suppressed even though no viewEnd went out.
+   * A post accepted after the unload - a bfcache-restored or cancelled-unload
+   * page's new view on this same transport - captures the current generation
+   * and dispatches normally.
    *
    * Residual 1.28.3 contract: in unbatched mode, a headers-pending post
-   * accepted before the final viewEnd is suppressed by design. This includes
+   * accepted before the unload is suppressed by design. This includes
    * an earlier view's pending viewEnd and `finalizeView(false)`'s same-task
    * held beacons (`flushPluginError`, `commitPendingPause`, `seekWindow.end`)
    * when `headers` is a function. Batched bodies are retained instead and the
@@ -424,8 +431,8 @@ export function createTransport(
 
   /**
    * Stamp each unload attempt independently, including the keepalive fallback.
-   * This sends without changing the unload generation; only a real final
-   * `sendUnload()` raises it.
+   * This sends without changing the unload generation; only a `sendUnload()`
+   * call that reaches the send raises it.
    *
    * @param body - Factory building the request body from the wire `sentAt`.
    */
