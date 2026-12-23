@@ -59,6 +59,28 @@ export const REPORTED_EVENTS = [
 /** One of the events in {@link REPORTED_EVENTS}. */
 export type ReportedEvent = (typeof REPORTED_EVENTS)[number];
 
+/**
+ * Core state keys the controller passes on. State is the source of truth: a
+ * request event (`playback:play`) can be refused, and `load()`, `unload()`,
+ * `seek()` and some providers write these without any event.
+ */
+export const MIRRORED_STATE = [
+  'playing',
+  'paused',
+  'currentTime',
+  'duration',
+  'bufferedAmount',
+  'volume',
+  'muted',
+  'fullscreen',
+  'error',
+  'buffering',
+  'live',
+] as const satisfies ReadonlyArray<keyof StateStore>;
+
+/** One of the keys in {@link MIRRORED_STATE}. */
+export type MirroredStateKey = (typeof MIRRORED_STATE)[number];
+
 /** Where the controller reports what happened. */
 export interface ControllerSink {
   /**
@@ -89,12 +111,12 @@ export interface ControllerSink {
    */
   event<K extends ReportedEvent>(name: K, payload: PlayerEventMap[K]): void;
   /**
-   * A state key no event announces changed on the current player.
+   * A mirrored state key changed on the current player.
    *
-   * @param key - `buffering` or `live`
+   * @param key - The key, one of {@link MIRRORED_STATE}
    * @param value - Its new value
    */
-  state(key: 'buffering' | 'live', value: boolean): void;
+  state<K extends MirroredStateKey>(key: K, value: StateStore[K]): void;
 }
 
 /** The settings that change on a running player rather than rebuilding it. */
@@ -206,8 +228,12 @@ export class PlayerController {
   #awaitingTeardowns = false;
   /** True while a reconcile is queued for the end of this tick. */
   #queued = false;
-  /** The source of the last `load()` call, until a `src` change consumes it. */
-  #explicitLoadSrc: string | null = null;
+  /**
+   * The source of a `load()` call made in this tick, so a `src` change to it
+   * rendered with the call does not load it twice. Forgotten at the end of the
+   * tick, and by `unload()` or a failed load.
+   */
+  #explicitLoad: { src: string } | null = null;
   /**
    * The source whose player was destroyed by `destroy()`, from outside, or by
    * a failed build. No player is built for it again until the source changes
@@ -272,8 +298,25 @@ export class PlayerController {
   async load(src: string, options?: LoadOptions): Promise<void> {
     const player = this.player;
     if (!player) return;
-    this.#explicitLoadSrc = src;
+    const marker = { src };
+    this.#explicitLoad = marker;
+    // A timer, not the next commit: this load's own state changes can commit
+    // before the render that carries the new `src`
+    setTimeout(() => this.#forgetLoad(marker), 0);
     await player.load(src, options);
+    // Core reports a failed load in state rather than by rejecting
+    if (this.player === player && player.getState().error) this.#forgetLoad(marker);
+  }
+
+  /**
+   * Unload the current player's source.
+   *
+   * @returns Resolves when unloaded, or at once without a player
+   * @throws When the player has been destroyed
+   */
+  async unload(): Promise<void> {
+    this.#explicitLoad = null;
+    await this.player?.unload();
   }
 
   /**
@@ -287,6 +330,15 @@ export class PlayerController {
     if (!build) return Promise.resolve();
     this.#haltedSource = build.source;
     return this.#teardown();
+  }
+
+  /**
+   * Forget an explicit load, unless a newer `load()` has replaced it.
+   *
+   * @param marker - The load to forget
+   */
+  #forgetLoad(marker: { src: string }): void {
+    if (this.#explicitLoad === marker) this.#explicitLoad = null;
   }
 
   /** Queue one reconcile for the end of this tick, however many changes land in it. */
@@ -322,8 +374,8 @@ export class PlayerController {
       if (build.host !== host) {
         void this.#teardown();
       } else if (source !== build.source) {
-        const consumed = this.#explicitLoadSrc === source;
-        this.#explicitLoadSrc = null;
+        const consumed = this.#explicitLoad?.src === source;
+        this.#explicitLoad = null;
         const rebuild =
           !build.ready || hasPerSourceSetting(build.config) || hasPerSourceSetting(config);
         if (rebuild) {
@@ -342,7 +394,7 @@ export class PlayerController {
 
     if (source === this.#haltedSource) return;
     this.#haltedSource = null;
-    this.#explicitLoadSrc = null;
+    this.#explicitLoad = null;
     this.#start(host, config, source);
   }
 
@@ -452,9 +504,8 @@ export class PlayerController {
     });
     player.subscribeToState((event) => {
       if (this.#build !== build) return;
-      if (event.key === 'buffering' || event.key === 'live') {
-        this.#sink.state(event.key, Boolean(event.value));
-      }
+      const key = MIRRORED_STATE.find((mirrored) => mirrored === event.key);
+      if (key) this.#sink.state(key, event.value as StateStore[typeof key]);
     });
   }
 
@@ -544,9 +595,7 @@ export function createMethods(controller: PlayerController) {
     pause: (): void => controller.player?.pause(),
     seek: (time: number): void => controller.player?.seek(time),
     load: (src: string, options?: LoadOptions): Promise<void> => controller.load(src, options),
-    unload: async (): Promise<void> => {
-      await controller.player?.unload();
-    },
+    unload: (): Promise<void> => controller.unload(),
     setVolume: (volume: number): void => controller.player?.setVolume(volume),
     setMuted: (muted: boolean): void => controller.player?.setMuted(muted),
     setPoster: (url: string): void => controller.player?.setPoster(url),

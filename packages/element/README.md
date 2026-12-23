@@ -61,19 +61,25 @@ const el = document.createElement('scarlett-player'); // typed as ScarlettPlayer
 el.src = 'https://example.com/video.m3u8';
 el.muted = true;
 el.volume = 0.5;
+
+el.addEventListener(
+  'ready',
+  () => {
+    console.log('Player ready', el.player);
+    void el.play();
+  },
+  { once: true }
+);
+
 document.querySelector('#stage')!.append(el);
-
-el.addEventListener('ready', () => {
-  console.log('Player ready', el.player);
-});
-
-await el.play();
 ```
 
 No player exists until the element is in the document and has a usable `src`
 or playlist, from an attribute or a property. Changes made in the same tick are
 applied once, the first build included, so properties set on the line after the
-element is created or upgraded still count.
+element is created or upgraded still count. That also means `el.player` is still
+`null` right after `append()`, and `play()` does nothing without a player: call
+it from a `ready` listener, or set `autoplay` before appending.
 
 ## Attributes
 
@@ -152,6 +158,10 @@ reports the next video under the old ID.
 - Nothing waits for a pending load. Removing the element or its last source
   destroys the player at once; setting a source again builds a new one.
 - Moving the element in the DOM keeps the player.
+- If you destroy the player yourself (`el.player.destroy()`), the element drops
+  it and removes its container. It builds a new one when the source changes,
+  when the element is reconnected, or on the next change after `el.destroy()`;
+  a change to anything else does not bring the old source back.
 - Each build renders into its own child `<div>` of the element, removed on
   teardown.
 
@@ -159,7 +169,10 @@ reports the next video under the old ID.
 
 Every event is a `CustomEvent` dispatched on the element, with the payload in
 `detail`. They do not bubble and are not composed, so listen on the element
-itself. The names match the Vue wrapper's events.
+itself. The names match the Vue wrapper's events, with one exception: fullscreen
+is `scarlettfullscreenchange`, not `fullscreenchange`. The browser's own
+`fullscreenchange` (a plain `Event` with no `detail`) bubbles out of the player
+and through the element, so the player's event needs a name of its own.
 
 | Event | `detail` | Description |
 |-------|----------|-------------|
@@ -177,7 +190,7 @@ itself. The names match the Vue wrapper's events.
 | `loadedmetadata` | the core `media:loadedmetadata` payload | A source's metadata loaded |
 | `qualitychange` | `{ quality: string, auto: boolean }` | The quality level changed |
 | `qualitylevels` | the core `quality:levels` payload | The available quality levels are known |
-| `fullscreenchange` | `{ fullscreen: boolean }` | Fullscreen was entered or left |
+| `scarlettfullscreenchange` | `{ fullscreen: boolean }` | Fullscreen was entered or left |
 | `destroy` | - | A player was destroyed: on teardown, on a rebuild, or through `destroy()` |
 
 In TypeScript, `ScarlettPlayerElementEventMap` gives each event's type.

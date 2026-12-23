@@ -160,7 +160,12 @@ export function usePlayerBinding(config: UseScarlettPlayerConfig): PlayerBinding
         handlers().onError?.(error);
       },
       state(key, value) {
-        update(key === 'buffering' ? { isBuffering: value } : { live: value });
+        if (key === 'duration') {
+          // HLS can write Infinity or NaN here while its event announces 0
+          update({ duration: Number.isFinite(value) ? (value as number) : 0 });
+        } else {
+          update({ [key === 'buffering' ? 'isBuffering' : key]: value } as Partial<PlayerState>);
+        }
       },
       event(name, payload) {
         const on = handlers();
@@ -168,12 +173,11 @@ export function usePlayerBinding(config: UseScarlettPlayerConfig): PlayerBinding
           case 'player:destroy':
             on.onDestroy?.();
             break;
+          // Requests, not facts: `playing` and `paused` come from state
           case 'playback:play':
-            update({ playing: true, paused: false });
             on.onPlay?.();
             break;
           case 'playback:pause':
-            update({ playing: false, paused: true });
             on.onPause?.();
             break;
           case 'playback:seeking':
@@ -228,15 +232,8 @@ export function usePlayerBinding(config: UseScarlettPlayerConfig): PlayerBinding
             break;
           }
           case 'source:unloaded':
-            // unload() writes the empty state without the events above
-            update({
-              playing: false,
-              paused: true,
-              currentTime: 0,
-              duration: 0,
-              bufferedAmount: 0,
-              error: null,
-            });
+            // For a provider that sends the events above without writing state
+            update({ currentTime: 0, duration: 0, bufferedAmount: 0, error: null });
             break;
           case 'error': {
             const error = payload as UseScarlettPlayerResult['error'];

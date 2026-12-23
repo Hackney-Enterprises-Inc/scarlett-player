@@ -171,12 +171,18 @@ describe('useScarlettPlayer', () => {
     await finishLoad(loads[0]);
     expect(latest.volume).toBe(0.8);
 
-    emit('playback:play');
+    act(() => {
+      pluginApi!.setState('playing', true);
+      pluginApi!.setState('paused', false);
+    });
     expect([latest.playing, latest.paused]).toEqual([true, false]);
     emit('media:loadedmetadata', { duration: 200 });
     emit('playback:timeupdate', { currentTime: 50 });
     expect([latest.currentTime, latest.duration, latest.progress]).toEqual([50, 200, 25]);
-    emit('playback:pause');
+    act(() => {
+      pluginApi!.setState('playing', false);
+      pluginApi!.setState('paused', true);
+    });
     expect([latest.playing, latest.paused]).toEqual([false, true]);
     emit('media:progress', { buffered: 0.4 });
     expect(latest.bufferedAmount).toBe(0.4);

@@ -518,6 +518,275 @@ describe('events and methods', () => {
   });
 });
 
+describe('fullscreen events', () => {
+  afterEach(() => {
+    delete (document as unknown as Record<string, unknown>).fullscreenElement;
+  });
+
+  it('one scarlettfullscreenchange per transition, and no fullscreenchange of its own', async () => {
+    const element = await readyElement({ src: SRC_A });
+    const container = containers(element)[0]!;
+    const own: Event[] = [];
+    const native: Event[] = [];
+    element.addEventListener('scarlettfullscreenchange', (event) => own.push(event));
+    element.addEventListener('fullscreenchange', (event) => native.push(event));
+
+    // jsdom has no fullscreen: stub `document.fullscreenElement` and fire the
+    // browser's own bubbling event from the build's div, which core hears on
+    // the document
+    const sent: Event[] = [];
+    const transition = (active: Element | null): void => {
+      Object.defineProperty(document, 'fullscreenElement', {
+        configurable: true,
+        get: () => active,
+      });
+      const event = new Event('fullscreenchange', { bubbles: true, composed: true });
+      sent.push(event);
+      container.dispatchEvent(event);
+    };
+
+    transition(container);
+    transition(null);
+
+    expect(own.every((event) => event instanceof CustomEvent && !event.bubbles)).toBe(true);
+    expect(own.map((event) => (event as CustomEvent).detail)).toEqual([
+      { fullscreen: true },
+      { fullscreen: false },
+    ]);
+    // Only the browser's two events: the element adds none under that name
+    expect(native).toEqual(sent);
+  });
+});
+
+describe('a player destroyed from outside', () => {
+  it('drops the build, and a src change builds a new working player', async () => {
+    const element = await readyElement({ src: SRC_A });
+    const lost = element.player!;
+    const seen: unknown[] = [];
+    element.addEventListener('destroy', () => seen.push(element.player));
+
+    await lost.destroy();
+    await drain();
+    expect(element.player).toBeNull();
+    expect(containers(element)).toHaveLength(0);
+    // The element had already let go when it announced the destroy
+    expect(seen).toEqual([null]);
+
+    element.src = SRC_B;
+    await drain();
+    finishLoad(loads.at(-1));
+    await drain();
+
+    expect(constructed).toHaveLength(2);
+    expect(element.player).toBe(constructed[1]);
+    expect(containers(element)).toHaveLength(1);
+    expect(srcOf(loads.at(-1))).toBe(SRC_B);
+  });
+
+  it('a live value changed afterwards throws nothing and does not bring the source back', async () => {
+    const element = await readyElement({ src: SRC_A });
+    const thrown: unknown[] = [];
+    const queue = globalThis.queueMicrotask.bind(globalThis);
+    vi.stubGlobal('queueMicrotask', (callback: () => void) =>
+      queue(() => {
+        try {
+          callback();
+        } catch (error) {
+          thrown.push(error);
+        }
+      })
+    );
+
+    try {
+      await element.player!.destroy();
+      element.muted = true;
+      element.poster = 'https://example.com/one.jpg';
+      element.volume = 0.2;
+      await drain();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    expect(thrown).toEqual([]);
+    expect(constructed).toHaveLength(1);
+    expect(element.muted).toBe(true);
+  });
+
+  it('reconnecting the element builds its source again', async () => {
+    const element = await readyElement({ src: SRC_A });
+    await element.player!.destroy();
+
+    element.remove();
+    await drain();
+    document.body.appendChild(element);
+    await drain();
+
+    expect(constructed).toHaveLength(2);
+    expect(element.player).toBe(constructed[1]);
+    expect(srcOf(loads.at(-1))).toBe(SRC_A);
+  });
+
+  it('clearing the source and setting it again builds it again', async () => {
+    const element = await readyElement({ src: SRC_A });
+    await element.player!.destroy();
+
+    element.src = '';
+    await drain();
+    element.src = SRC_A;
+    await drain();
+
+    expect(constructed).toHaveLength(2);
+    expect(element.player).toBe(constructed[1]);
+  });
+
+  it('after destroy() the next change builds its source again', async () => {
+    const element = await readyElement({ src: SRC_A });
+    await element.player!.destroy();
+
+    await element.destroy();
+    element.muted = true;
+    await drain();
+
+    expect(constructed).toHaveLength(2);
+    expect(element.player).toBe(constructed[1]);
+  });
+
+  it('the next build and destroy() both wait for the lost player to finish', async () => {
+    const gate = deferred();
+    const log: string[] = [];
+    const element = makeElement({ src: SRC_A, ...QUIET });
+    element.plugins = () => [recordingPlugin('gate', log, gate.promise)];
+    document.body.appendChild(element);
+    await drain();
+    finishLoad(loads.at(-1));
+    await drain();
+
+    void element.player!.destroy();
+    element.src = SRC_B;
+    await drain();
+    expect(constructed).toHaveLength(1);
+
+    let destroyed = false;
+    void element.destroy().then(() => {
+      destroyed = true;
+    });
+    await drain();
+    expect(destroyed).toBe(false);
+
+    gate.resolve();
+    await drain();
+    expect(destroyed).toBe(true);
+    expect(lifecycle.indexOf('destroyed 0')).toBeLessThan(lifecycle.indexOf('init 1'));
+    expect(containers(element)).toHaveLength(1);
+  });
+
+  it('destroyed during init: no ready, no error, and a new source builds', async () => {
+    const element = makeElement({ src: SRC_A, ...QUIET });
+    const events: string[] = [];
+    element.addEventListener('ready', () => events.push('ready'));
+    element.addEventListener('error', () => events.push('error'));
+    document.body.appendChild(element);
+    await drain();
+
+    await element.player!.destroy();
+    await drain();
+    expect(element.player).toBeNull();
+    expect(containers(element)).toHaveLength(0);
+    expect(events).toEqual([]);
+
+    element.muted = true;
+    await drain();
+    expect(constructed).toHaveLength(1);
+
+    element.src = SRC_B;
+    await drain();
+    expect(element.player).toBe(constructed[1]);
+    expect(containers(element)).toHaveLength(1);
+  });
+
+  it('a failed build is still retried on the next change', async () => {
+    const element = makeElement({ src: SRC_A, ...QUIET });
+    element.plugins = () => {
+      throw new Error('plugin factory failed');
+    };
+    document.body.appendChild(element);
+    await drain();
+    expect(element.player).toBeNull();
+
+    element.plugins = undefined;
+    await drain();
+
+    expect(element.player).not.toBeNull();
+    expect(containers(element)).toHaveLength(1);
+  });
+});
+
+describe('the explicit load() marker', () => {
+  /**
+   * Call `load()` on a ready element and settle it.
+   *
+   * @param element - The element
+   * @param src - The source
+   * @param outcome - Whether the media element loads it or fails
+   */
+  async function explicitLoad(
+    element: ScarlettPlayerElement,
+    src: string,
+    outcome: 'loads' | 'fails' = 'loads'
+  ): Promise<void> {
+    const pending = element.load(src);
+    await drain();
+    if (outcome === 'loads') finishLoad(loads.at(-1));
+    else loads.at(-1)!.dispatchEvent(new Event('error'));
+    await pending;
+    await drain();
+  }
+
+  it('load(), unload(), then src of the same source loads it', async () => {
+    const element = await readyElement({ src: SRC_A });
+    await explicitLoad(element, SRC_B);
+    await element.unload();
+
+    element.src = SRC_B;
+    await drain();
+
+    expect(playerLoads).toEqual([SRC_A, SRC_B, SRC_B]);
+    expect(srcOf(loads.at(-1))).toBe(SRC_B);
+  });
+
+  it('a failed load(), then src of the same source loads it', async () => {
+    const element = await readyElement({ src: SRC_A });
+    await explicitLoad(element, SRC_B, 'fails');
+    expect(element.getState()?.error).not.toBeNull();
+
+    element.src = SRC_B;
+    await drain();
+
+    expect(playerLoads).toEqual([SRC_A, SRC_B, SRC_B]);
+  });
+
+  it('load() and unload() in the same tick as the src change: src loads it', async () => {
+    const element = await readyElement({ src: SRC_A });
+
+    void element.load(SRC_B);
+    void element.unload();
+    element.src = SRC_B;
+    await drain();
+
+    expect(playerLoads).toEqual([SRC_A, SRC_B, SRC_B]);
+  });
+
+  it('src set then load() of it in the same tick loads once', async () => {
+    const element = await readyElement({ src: SRC_A });
+
+    element.src = SRC_B;
+    void element.load(SRC_B, { autoplay: false });
+    await drain();
+
+    expect(playerLoads).toEqual([SRC_A, SRC_B]);
+  });
+});
+
 describe('element only', () => {
   it('a DOM move keeps the player', async () => {
     const element = await readyElement({ src: SRC_A });

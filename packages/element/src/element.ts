@@ -29,7 +29,9 @@ import {
 
 /**
  * The events `<scarlett-player>` dispatches, by name, with the type of each
- * event's `detail`. The names match the Vue wrapper's emits.
+ * event's `detail`. The names match the Vue wrapper's emits, except
+ * `scarlettfullscreenchange` (Vue's `fullscreenchange`): a DOM event under that
+ * name would collide with the browser's own, which bubbles through the element.
  *
  * Every one is a `CustomEvent` that does not bubble and is not composed:
  * listen on the element itself.
@@ -64,7 +66,7 @@ export interface ScarlettPlayerElementEventMap {
   /** The available quality levels are known. */
   qualitylevels: CustomEvent<PlayerEventMap['quality:levels']>;
   /** Fullscreen was entered or left. */
-  fullscreenchange: CustomEvent<{ fullscreen: boolean }>;
+  scarlettfullscreenchange: CustomEvent<{ fullscreen: boolean }>;
   /** A player was destroyed: on teardown, on a rebuild, or through `destroy()`. */
   destroy: CustomEvent<undefined>;
 }
@@ -91,7 +93,7 @@ const FORWARDED_EVENTS = [
   ['volume:change', 'volumechange'],
   ['quality:change', 'qualitychange'],
   ['quality:levels', 'qualitylevels'],
-  ['fullscreen:change', 'fullscreenchange'],
+  ['fullscreen:change', 'scarlettfullscreenchange'],
   ['error', 'error'],
 ] as const satisfies ReadonlyArray<
   readonly [keyof PlayerEventMap, keyof ScarlettPlayerElementEventMap]
@@ -230,6 +232,9 @@ function liveValuesOf(config: Partial<EmbedConfig>, volume: number | undefined):
  *   destroys it, then builds again with the latest values.
  * - Moving the element in the DOM keeps the player: teardown waits a
  *   microtask and checks `isConnected`.
+ * - A player destroyed by someone else (`el.player.destroy()`) is dropped and
+ *   its container removed. Its source is not built again until the source
+ *   changes, the element is reconnected, or a change follows `destroy()`.
  *
  * Attributes: exactly those `parseDataAttributes()` reads (`observedAttributes`
  * is `PARSED_ATTRIBUTES`). Properties: `src`, `poster`, `muted`, `autoplay`,
@@ -260,8 +265,10 @@ export class ScarlettPlayerElement extends ElementBase {
   #queued = false;
   /** Releases this element's claim on the `display: block` stylesheet. */
   #releaseStyles: ReleaseStyles | null = null;
-  /** The source of the last `load()` call, until a `src` change consumes it. */
+  /** The source of a `load()` call made this tick: the next reconcile takes it. */
   #explicitLoadSrc: string | null = null;
+  /** The source of a player destroyed from outside: not built again while it is current. */
+  #haltedSource: string | null = null;
 
   #src: string | undefined;
   #poster: string | undefined;
@@ -636,6 +643,8 @@ export class ScarlettPlayerElement extends ElementBase {
     const player = this.player;
     if (!player) return;
     this.#explicitLoadSrc = src;
+    // This tick's reconcile takes the marker, so one is queued if none is
+    this.#schedule();
     await player.load(src, options);
   }
 
@@ -646,6 +655,8 @@ export class ScarlettPlayerElement extends ElementBase {
    * @throws When the player has been destroyed
    */
   async unload(): Promise<void> {
+    // Whatever was loaded is leaving, so a `src` change to it has to load it
+    this.#explicitLoadSrc = null;
     await this.player?.unload();
   }
 
@@ -653,10 +664,12 @@ export class ScarlettPlayerElement extends ElementBase {
    * Destroy the current player and remove its container. The next change to
    * an attribute or property, or reconnecting the element, builds a new one.
    *
-   * @returns Resolves when the player has been destroyed
+   * @returns Resolves when the player, and any still being torn down, has been destroyed
    */
   destroy(): Promise<void> {
-    return this.#teardown();
+    this.#haltedSource = null;
+    void this.#teardown();
+    return Promise.all(this.#teardowns).then(() => {});
   }
 
   // ===== Read-only state =====
@@ -750,8 +763,12 @@ export class ScarlettPlayerElement extends ElementBase {
    */
   #reconcile(): void {
     const build = this.#build;
+    // A `load()` call covers only a `src` change made in its own tick
+    const explicit = this.#explicitLoadSrc;
+    this.#explicitLoadSrc = null;
 
     if (!this.isConnected) {
+      this.#haltedSource = null;
       if (build) void this.#teardown();
       this.#releaseStyles?.();
       this.#releaseStyles = null;
@@ -762,14 +779,14 @@ export class ScarlettPlayerElement extends ElementBase {
     const source = sourceOf(config);
 
     if (!source) {
+      this.#haltedSource = null;
       if (build) void this.#teardown();
       return;
     }
 
     if (build) {
       if (source !== build.source) {
-        const consumed = this.#explicitLoadSrc === source;
-        this.#explicitLoadSrc = null;
+        const consumed = explicit === source;
         const rebuild =
           !build.ready || hasPerSourceSetting(build.config) || hasPerSourceSetting(config);
         if (rebuild) {
@@ -786,7 +803,8 @@ export class ScarlettPlayerElement extends ElementBase {
       }
     }
 
-    this.#explicitLoadSrc = null;
+    if (source === this.#haltedSource) return;
+    this.#haltedSource = null;
     this.#start(config, source);
   }
 
@@ -827,19 +845,19 @@ export class ScarlettPlayerElement extends ElementBase {
     createEmbed(container, config, {
       onCreate: (player) => {
         build.player = player;
+        // First, so a `destroy` listener already sees the element without it.
+        // The element's own teardowns let go of the build before destroying.
+        player.on('player:destroy', () => {
+          if (this.#build === build) this.#lose(build);
+        });
         this.#forwardEvents(player);
         if (build.live.volume !== undefined) player.setVolume(build.live.volume);
         for (const plugin of this.#plugins?.() ?? []) player.registerPlugin(plugin);
       },
     }).then(
       (player) => {
-        if (this.#build !== build) return;
-        if (!player) {
-          // Destroyed during init by someone else (`el.player.destroy()`)
-          this.#build = null;
-          container.remove();
-          return;
-        }
+        // Null: destroyed during init from outside, and `#lose` has handled it
+        if (this.#build !== build || !player) return;
         build.ready = true;
         this.#dispatch('ready', player);
       },
@@ -848,7 +866,10 @@ export class ScarlettPlayerElement extends ElementBase {
           this.#build = null;
           container.remove();
         }
-        this.#dispatch('error', error instanceof Error ? error : new Error(String(error)));
+        // A failing create destroys its own player, which `#lose` saw: that
+        // is no outside destroy, so the next change tries the source again
+        if (this.#haltedSource === build.source) this.#haltedSource = null;
+        this.#dispatch('error',error instanceof Error ? error : new Error(String(error)));
       }
     );
   }
@@ -881,8 +902,37 @@ export class ScarlettPlayerElement extends ElementBase {
     const build = this.#build;
     if (!build) return Promise.resolve();
     this.#build = null;
+    return this.#track(build, build.player ? build.player.destroy() : Promise.resolve());
+  }
 
-    const done = (build.player ? build.player.destroy() : Promise.resolve())
+  /**
+   * The current build's player was destroyed from outside: forget the build,
+   * and do not build its source again until it changes.
+   *
+   * @param build - The current build
+   */
+  #lose(build: Build): void {
+    this.#build = null;
+    this.#haltedSource = build.source;
+    // Read destroy() a microtask later: inside its own `player:destroy` event
+    // the shared destroy promise is not yet stored, and a second call would
+    // resolve at once, before the plugins have finished
+    void this.#track(
+      build,
+      Promise.resolve().then(() => build.player?.destroy())
+    );
+  }
+
+  /**
+   * Remember a running teardown, so the next build waits for it, and remove
+   * the build's container when it is done.
+   *
+   * @param build - The build being torn down
+   * @param destroying - Its player's destroy
+   * @returns Resolves when the teardown has finished
+   */
+  #track(build: Build, destroying: Promise<void>): Promise<void> {
+    const done = destroying
       .catch(() => {})
       .then(() => {
         build.container.remove();

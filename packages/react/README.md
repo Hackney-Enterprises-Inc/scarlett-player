@@ -89,6 +89,12 @@ except `init` (the hook builds the player itself):
   `setPoster`, `requestFullscreen`, `exitFullscreen`, `toggleFullscreen`,
   `getQualities`, `setQuality`, `getCurrentQuality`.
 
+The state values follow the core player's state. `playing` turns true once
+playback has started, not when `play()` is called, and stays false when the
+browser refuses to play (unmuted autoplay, for example). `onPlay` also fires for
+a `play()` the browser then refuses, so read `playing` to know whether it took
+effect.
+
 The config takes the same settings and event callbacks as the component's
 props. For anything else, use `player`, the core player.
 
