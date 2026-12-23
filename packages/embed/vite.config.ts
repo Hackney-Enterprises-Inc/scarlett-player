@@ -44,6 +44,35 @@ const isVideo = process.env.BUILD_VIDEO === 'true';
 const isAudio = process.env.BUILD_AUDIO === 'true';
 
 /**
+ * BUILD_FACTORY=true: `@scarlett-player/embed/factory` (src/factory.ts).
+ *
+ * For npm consumers and the wrapper packages, not the CDN, so it is nothing
+ * like the other builds: ESM only, unminified, one file per source module
+ * under `dist/factory/` (scripts/upload-cdn.sh uploads top-level `dist` files
+ * only, so none of it reaches the CDN), and every `@scarlett-player/*` package
+ * and `hls.js` left as an import for the consumer's bundler to resolve once.
+ * A bundled copy of `@scarlett-player/ui` would carry a second control
+ * registry, and the chapters, clip and share buttons, registered by plugins
+ * that import the consumer's copy, would never show.
+ */
+const isFactory = process.env.BUILD_FACTORY === 'true';
+
+/** Where the factory build writes, beside the flat CDN files. */
+const FACTORY_OUT_DIR = `${OUT_DIR}/factory`;
+
+/**
+ * Whether the factory build leaves an import to the consumer.
+ *
+ * Matched by package prefix, so a subpath (`@scarlett-player/hls/light`,
+ * `@scarlett-player/core/error-handler`, `hls.js/light`) is external too.
+ *
+ * @param id - The import specifier
+ * @returns True for every `@scarlett-player/*` package and `hls.js`
+ */
+const isFactoryExternal = (id: string): boolean =>
+  id.startsWith('@scarlett-player/') || id === 'hls.js' || id.startsWith('hls.js/');
+
+/**
  * Addon builds: BUILD_ADDON=<stem> (embed.addon.<stem>.js).
  *
  * An addon is loaded beside an embed build and registers its plugin through
@@ -71,6 +100,9 @@ const ADDONS = [
 const addon = process.env.BUILD_ADDON as (typeof ADDONS)[number] | undefined;
 if (addon !== undefined && !ADDONS.includes(addon)) {
   throw new Error(`BUILD_ADDON must be one of ${ADDONS.join(', ')}; got "${addon}"`);
+}
+if (isFactory && (addon !== undefined || isVideo || isAudio)) {
+  throw new Error('BUILD_FACTORY cannot be combined with BUILD_ADDON, BUILD_VIDEO or BUILD_AUDIO');
 }
 
 /**
@@ -117,7 +149,10 @@ const addonGlobalName = (stem: string): string =>
 let entry: string;
 let baseName: string;
 
-if (addon) {
+if (isFactory) {
+  entry = resolve(__dirname, 'src/factory.ts');
+  baseName = 'factory';
+} else if (addon) {
   entry = resolve(__dirname, `src/addons/${addon}.ts`);
   baseName = `embed.addon.${addon}`;
 } else if (isVideo) {
@@ -269,7 +304,45 @@ const guardSharedChunks = (): Plugin => {
   };
 };
 
-export default defineConfig({
+/**
+ * The factory build's whole config. Kept apart from the CDN config below so
+ * that none of the ten CDN builds' options can change because of it.
+ *
+ * `preserveModules` writes each source module the factory needs as its own
+ * file (`dist/factory/factory.js`, `create-embed.js`, `parser.js`,
+ * `addons/runtime.js`, ...), so every relative import resolves inside
+ * `dist/factory/`. The types come from `tsc`, as `dist/factory.d.ts`.
+ */
+const factoryConfig = defineConfig({
+  build: {
+    lib: {
+      entry,
+      formats: ['es'],
+    },
+    rollupOptions: {
+      external: isFactoryExternal,
+      output: {
+        preserveModules: true,
+        preserveModulesRoot: resolve(__dirname, 'src'),
+        entryFileNames: '[name].js',
+        exports: 'named',
+      },
+    },
+    minify: false,
+    sourcemap: true,
+    target: 'es2020',
+    outDir: FACTORY_OUT_DIR,
+    // NEVER true, as for the CDN builds: the factory writes into dist/, which
+    // tsc and the other builds have already filled.
+    emptyOutDir: false,
+  },
+  define: {
+    // src/version.ts reads it; see the CDN config's define below.
+    __PKG_VERSION__: JSON.stringify(pkg.version),
+  },
+});
+
+export default isFactory ? factoryConfig : defineConfig({
   plugins: [guardSharedChunks()],
   resolve: { alias: addonAliases },
   build: {

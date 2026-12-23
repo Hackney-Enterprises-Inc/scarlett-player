@@ -39,6 +39,8 @@ For AI coding agents: [llms.txt](https://scarlettplayer.com/llms.txt) indexes th
 - **Audio Player** - Compact audio UI with artwork, progress, and media session integration
 - **Modern UI** - Video and audio controls with keyboard shortcuts and theming
 - **Vue 3 Integration** - Component wrapper and composable with reactive state
+- **Web Component** - A `<scarlett-player>` custom element, configured with the embed's attributes, for plain HTML or any framework
+- **React Integration** - A `<ScarlettPlayer>` component with a ref and a `useScarlettPlayer()` hook, for React 18 and 19, safe in server rendering
 - **CDN Embed** - Drop-in script tag, no bundler required
 - **TypeScript** - Fully typed API across all packages
 - **2,700+ Tests** - Vitest unit coverage plus a headless-Chrome verification harness with local HLS fixtures
@@ -70,6 +72,12 @@ npm install @scarlett-player/clips         # Viewer-created clips: range selecti
 
 # Vue 3 wrapper
 npm install @scarlett-player/vue
+
+# <scarlett-player> custom element (npm only, for a bundler)
+npm install @scarlett-player/element
+
+# React 18/19 component and hook (npm only, for a bundler)
+npm install @scarlett-player/react
 
 # CDN embed script (drop-in, no bundler required)
 npm install @scarlett-player/embed
@@ -219,6 +227,62 @@ const { player, isReady, currentTime, duration, progress, play, pause, seek } =
 
 [See full Vue 3 docs ->](./packages/vue/README.md)
 
+## Web Component
+
+```html
+<scarlett-player
+  src="https://example.com/video.m3u8"
+  poster="https://example.com/poster.jpg"
+></scarlett-player>
+
+<script type="module">
+  // Registers <scarlett-player>. Import '@scarlett-player/element' instead
+  // for the class alone (safe in Node, registers nothing).
+  import '@scarlett-player/element/define';
+
+  const el = document.querySelector('scarlett-player');
+  el.addEventListener('ready', () => console.log('Player ready!', el.player));
+</script>
+```
+
+The element reads the same attributes as the CDN embed and builds the same
+player. `src`, `poster`, `muted`, `autoplay` and `volume` update the running
+player; events are non-bubbling `CustomEvent`s with the payload in `detail`.
+It is published to npm only, for a bundler.
+
+[See full element docs ->](./packages/element/README.md)
+
+## React
+
+```tsx
+'use client';
+
+import { useRef } from 'react';
+import { ScarlettPlayer, type ScarlettPlayerRef } from '@scarlett-player/react';
+
+export function Video() {
+  const playerRef = useRef<ScarlettPlayerRef>(null);
+
+  return (
+    <ScarlettPlayer
+      ref={playerRef}
+      src="https://example.com/video.m3u8"
+      poster="https://example.com/poster.jpg"
+      onReady={(player) => console.log('Player ready!', player)}
+      onTimeUpdate={({ currentTime }) => console.log(currentTime)}
+    />
+  );
+}
+```
+
+The component takes the embed's settings as props and builds the same player
+as the CDN embed; `useScarlettPlayer()` gives the same player as React state and
+methods. `src`, `poster`, `muted`, `autoplay` and `volume` update the running
+player. The server renders a plain `<div>`, and the built file starts with
+`'use client'`. React 18 and 19; published to npm only, for a bundler.
+
+[See full React docs ->](./packages/react/README.md)
+
 ## CDN Embed (No Bundler)
 
 ```html
@@ -285,6 +349,8 @@ Lighter builds available: `embed.video.umd.cjs` (video only) and `embed.audio.um
 | `@scarlett-player/gestures` | Gestures - double-tap left/right to seek with accumulation, tap to toggle controls, touch only |
 | `@scarlett-player/clips` | Clips - two-handle in/out range selection, loop preview, submission through a host callback or a built-in POST. VOD only in v1; the player captures the range, the server produces the clip |
 | `@scarlett-player/vue` | Vue 3 - `<ScarlettPlayer>` component + `useScarlettPlayer()` composable |
+| `@scarlett-player/element` | Web Component - `<scarlett-player>` custom element built on the embed factory, configured with the embed's attributes; npm only |
+| `@scarlett-player/react` | React 18/19 - `<ScarlettPlayer>` component with a ref + `useScarlettPlayer()` hook, built on the embed factory; server-render safe, npm only |
 | `@scarlett-player/embed` | CDN embed - auto-init via data attributes, UMD + ESM bundles, video/audio/full entry points |
 
 ## Analytics
@@ -497,7 +563,7 @@ WHEP Monitor panel and in the package README) and join
 
 ### Versioning
 
-Uses [Changesets](https://github.com/changesets/changesets) with fixed versioning - all 19 packages share the same version number. Releases are automated on merge to `main`; see [Releasing](docs/contributing.md#releasing).
+Uses [Changesets](https://github.com/changesets/changesets) with fixed versioning - all 21 packages share the same version number. Releases are automated on merge to `main`; see [Releasing](docs/contributing.md#releasing).
 
 ```bash
 pnpm changeset        # Create a changeset for your changes
@@ -528,6 +594,8 @@ packages/
     gestures/       # Double-tap seek, tap to toggle controls
     clips/          # Viewer-created clips (range selection, loop preview, host submission)
   vue/              # Vue 3 component + composable
+  element/          # <scarlett-player> custom element (built on the embed factory)
+  react/            # React component + hook (built on the embed factory)
   embed/            # CDN embed (video, audio, and full builds)
 demo/               # Playground source: index.html, demo.ts, site-controller.ts, scenarios.ts, snippets.ts;
                     # home.ts + home-player.ts (homepage entry, player loaded on Play); build.cjs
@@ -572,10 +640,10 @@ configs), so no transpilation below that is applied.
 - [x] Viewer-created clips (range selection, loop preview, host submission)
 - [x] Low-latency HLS (LL-HLS) - part loading, latency catch-up, live metrics, GO LIVE
 - [x] WHEP (WebRTC) live monitoring - sub-second preview, bearer tokens, the HLS reconnect scheduler, receiver-side latency
+- [x] Web Component wrapper (`<scarlett-player>`, npm)
+- [x] React component wrapper (`<ScarlettPlayer>` and `useScarlettPlayer()`, npm)
 - [ ] DRM support - Sprint 2
 - [ ] Internationalization (i18n) - Sprint 2
-- [ ] React component wrapper
-- [ ] Web Component wrapper - Sprint 3
 
 ## License
 

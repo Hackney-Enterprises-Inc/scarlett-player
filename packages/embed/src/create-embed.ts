@@ -5,7 +5,13 @@
  * Each build (full, video, audio) uses this with different plugin sets.
  */
 
-import { ScarlettPlayer, createPlayer, injectSharedStyles, type Plugin } from '@scarlett-player/core';
+import {
+  ScarlettPlayer,
+  createPlayer,
+  injectSharedStyles,
+  type PlayerOptions,
+  type Plugin,
+} from '@scarlett-player/core';
 import type {
   EmbedConfig,
   EmbedPlayerOptions,
@@ -356,13 +362,104 @@ function applyLockScreenMetadata(
 }
 
 /**
- * Create an embed player with the given plugins
+ * Lifecycle hooks for `createEmbedPlayer()`.
+ *
+ * Passing this object at all, even empty, makes `createEmbedPlayer()` construct
+ * the player itself instead of going through core's `createPlayer()`, so the
+ * player exists (and can be destroyed) before its first load finishes.
+ */
+export interface EmbedPlayerHooks {
+  /**
+   * Called with the player once it is constructed and before `init()` runs,
+   * so a listener added here hears `player:ready` and the first load's events.
+   * Destroying the player here, or at any point before `init()` settles, makes
+   * `createEmbedPlayer()` resolve `null`. Throwing destroys the player and
+   * rejects the create with the thrown error.
+   *
+   * @param player - The constructed, not yet initialised player
+   */
+  onCreate?(player: ScarlettPlayer): void;
+}
+
+/**
+ * Construct a player, hand it to `hooks.onCreate`, then initialise it.
+ *
+ * "Destroyed" is read from the player's own `player:destroy` event, which
+ * `destroy()` emits synchronously, so it covers both ways core settles
+ * `init()` around a destroy: it rejects when the destroy lands before the
+ * first load (load() refuses a destroyed player) and resolves when the destroy
+ * lands during it (the load bails as superseded).
+ *
+ * @param options - The options `createPlayer()` would have been given
+ * @param hooks - The caller's hooks
+ * @returns The initialised player, or null when it was destroyed during init
+ * @throws The hook's or `init()`'s error, after destroying the player
+ */
+async function createHookedPlayer(
+  options: PlayerOptions,
+  hooks: EmbedPlayerHooks
+): Promise<ScarlettPlayer | null> {
+  const player = new ScarlettPlayer(options);
+  let destroyed = false;
+  player.once('player:destroy', () => {
+    destroyed = true;
+  });
+
+  try {
+    hooks.onCreate?.(player);
+  } catch (error) {
+    await destroyAfterFailure(player);
+    throw error;
+  }
+
+  try {
+    await player.init();
+  } catch (error) {
+    if (destroyed) return null;
+    await destroyAfterFailure(player);
+    throw error;
+  }
+
+  return destroyed ? null : player;
+}
+
+/**
+ * Destroy a half-built player whose create is failing. A teardown error is
+ * dropped so the create rejects with the error that actually failed it.
+ *
+ * @param player - The player to destroy
+ */
+async function destroyAfterFailure(player: ScarlettPlayer): Promise<void> {
+  try {
+    await player.destroy();
+  } catch {
+    // The original failure is what the caller needs to see
+  }
+}
+
+/**
+ * Create an embed player with the given plugins.
+ *
+ * Without `hooks` the player is built through core's `createPlayer()`, as the
+ * CDN entries always have. With `hooks` (even an empty object) it is
+ * constructed here, `hooks.onCreate` runs before `init()`, a destroy during
+ * `init()` resolves `null` without logging, and a hook or `init()` failure
+ * destroys the half-built player before rejecting.
+ *
+ * @param container - Element the player renders into
+ * @param config - The embed config
+ * @param pluginCreators - The creators this build ships
+ * @param availableTypes - The player types this build supports
+ * @param hooks - Lifecycle hooks; their presence selects the constructing path
+ * @returns The player, or null when there is no source or it was destroyed during init
+ * @throws When the type is not in this build, or creating the player fails
  */
 export async function createEmbedPlayer(
   container: HTMLElement,
   config: Partial<EmbedConfig>,
   pluginCreators: PluginCreators,
-  availableTypes: PlayerType[]
+  availableTypes: PlayerType[],
+  hooks?: EmbedPlayerHooks
 ): Promise<ScarlettPlayer | null> {
   const type = config.type || 'video';
 
@@ -654,21 +751,34 @@ export async function createEmbedPlayer(
     // window silent.
     adjustLivePlayers(pluginCreators, 1);
 
-    // Create player. Only a rejection here releases the count: once it
-    // resolves, the player exists whatever the steps below do.
+    const playerOptions: PlayerOptions = {
+      container,
+      src: config.src || config.playlist?.[0]?.src || '',
+      autoplay: config.autoplay || false,
+      muted: config.muted || false,
+      // Item art only for the item that is playing, in the order its track
+      // carries it, so selecting it again later shows the same image.
+      poster: config.poster || config.artwork || playingItem?.artwork || playingItem?.poster,
+      loop: config.loop || false,
+      plugins,
+    };
+
+    // Create player. Only a rejection, or a destroy during init, releases the
+    // count: once a player is returned, it exists whatever the steps below do.
     let player: ScarlettPlayer;
     try {
-      player = await createPlayer({
-        container,
-        src: config.src || config.playlist?.[0]?.src || '',
-        autoplay: config.autoplay || false,
-        muted: config.muted || false,
-        // Item art only for the item that is playing, in the order its track
-        // carries it, so selecting it again later shows the same image.
-        poster: config.poster || config.artwork || playingItem?.artwork || playingItem?.poster,
-        loop: config.loop || false,
-        plugins,
-      });
+      if (hooks) {
+        const created = await createHookedPlayer(playerOptions, hooks);
+        if (!created) {
+          // Destroyed during init: no player was handed out, so the count
+          // goes back as on a rejection, and nothing below may touch it.
+          adjustLivePlayers(pluginCreators, -1);
+          return null;
+        }
+        player = created;
+      } else {
+        player = await createPlayer(playerOptions);
+      }
     } catch (error) {
       adjustLivePlayers(pluginCreators, -1);
       throw error;

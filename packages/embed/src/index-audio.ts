@@ -32,6 +32,7 @@ import { createMediaSessionPlugin } from '@scarlett-player/media-session';
 import type { ScarlettPlayerGlobal, PlayerType } from './types';
 import { createScarlettPlayerAPI, setupAutoInit, type PluginCreators } from './create-embed';
 import { PKG_VERSION } from './version';
+import './global';
 
 // Re-export types
 export type { EmbedConfig, EmbedPlayerOptions, ScarlettPlayerGlobal, PlayerType } from './types';

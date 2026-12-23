@@ -12,9 +12,9 @@ Scarlett Player replaced Video.js as the player behind [The Stream Platform](htt
 | Streaming formats | HLS (hls.js, or native HLS for AirPlay and browsers without MSE), native files, WHEP | HLS and DASH through VHS, bundled in the default v8 build |
 | DRM | Not shipped (planned) | Through `videojs-contrib-eme` |
 | WHEP (WebRTC) | First-party provider | Third-party plugins only |
-| Framework bindings | Vue 3 | v10: React components and HTML custom elements |
+| Framework bindings | Vue 3; React 18 and 19, and a `<scarlett-player>` custom element, since 1.29.0 | v10: React components and HTML custom elements |
 | TypeScript | Written in TypeScript | v8 ships type declarations; v10 announces first-class TypeScript support |
-| Plugins | 19 first-party packages | A [plugin directory](https://legacy.videojs.org/plugins/); 381 npm packages carry the `videojs-plugin` keyword (September 22, 2026) |
+| Plugins | 21 first-party packages (since 1.29.0) | A [plugin directory](https://legacy.videojs.org/plugins/); 381 npm packages carry the `videojs-plugin` keyword (September 22, 2026) |
 
 ## Architecture and framework integration
 
@@ -22,7 +22,7 @@ Video.js v8 uses a player, component and plugin model. Its React guide imports `
 
 Video.js v10 splits state, media and UI into separate parts, with composable features and optional skins. It ships React hooks and components and HTML custom elements. Its installation guide says the framework guides "use the HTML custom elements until we add first-party Vue and Svelte packages." Modular composition and TypeScript support are therefore not things only Scarlett offers. [v10 announcement](https://videojs.org/blog/videojs-v10-beta-hello-world-again), [v10 installation](https://videojs.org/docs/framework/react/how-to/installation)
 
-Scarlett keeps each state key in its own signal and gives every plugin an instance-specific API with state, events, the container and a logger. Its [Vue composable](../packages/vue/src/composables/useScarlettPlayer.ts) turns events and state subscriptions into Vue refs without polling. There is no first-party React package yet; a React wrapper and a Web Component wrapper are on the [roadmap](../README.md#roadmap). The player always needs a DOM container, even when you leave out its UI plugin. See [Architecture](architecture.md) for the full design.
+Scarlett keeps each state key in its own signal and gives every plugin an instance-specific API with state, events, the container and a logger. Its [Vue composable](../packages/vue/src/composables/useScarlettPlayer.ts) turns events and state subscriptions into Vue refs without polling. Since 1.29.0 it also ships a first-party [React component and hook](../packages/react/README.md), which keep the player's state as React state, and a [`<scarlett-player>` custom element](../packages/element/README.md), configured with the same attributes as the embed. The player always needs a DOM container, even when you leave out its UI plugin. See [Architecture](architecture.md) for the full design.
 
 ## Streaming capabilities
 
@@ -40,7 +40,7 @@ Video.js v8 has its core-only build, and the v10 announcement describes much sma
 
 ## Which to choose
 
-Scarlett is worth evaluating if you build in Vue and want first-party WHEP playback, viewer clipping, QoE analytics sent to your own endpoint, and a typed plugin API in one set of packages. Video.js is the safer choice if you depend on DASH, EME-based DRM or existing Video.js plugins, all of which you would have to replace to move. React teams should compare Video.js v10's first-party React API with the custom integration Scarlett currently needs.
+Scarlett is worth evaluating if you build in Vue and want first-party WHEP playback, viewer clipping, QoE analytics sent to your own endpoint, and a typed plugin API in one set of packages. Video.js is the safer choice if you depend on DASH, EME-based DRM or existing Video.js plugins, all of which you would have to replace to move. React teams should compare Video.js v10's first-party React API with Scarlett's React component and hook, available since 1.29.0.
 
 Neither license removes the work of integrating and maintaining a player. Also compare the Apache-2.0 and MIT terms for the exact packages you would ship.
 

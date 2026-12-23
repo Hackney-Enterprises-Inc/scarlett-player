@@ -681,7 +681,7 @@ function packageList() {
 function llmsTxt(version) {
   return `# Scarlett Player
 
-> Open-source, plugin-based video and audio player for the web, written in TypeScript: HLS adaptive streaming, native formats, WHEP live playback, captions, chapters, clips and casting, with a Vue wrapper and a CDN embed. Published to npm as @scarlett-player/* packages, all at one version (currently ${version}). MIT licensed.
+> Open-source, plugin-based video and audio player for the web, written in TypeScript: HLS adaptive streaming, native formats, WHEP live playback, captions, chapters, clips and casting, with a Vue wrapper, a React component and hook, a <scarlett-player> custom element and a CDN embed. Published to npm as @scarlett-player/* packages, all at one version (currently ${version}). MIT licensed.
 
 Every guide and comparison below is also a web page at the same path without \`index.md\`. ${SITE_ORIGIN}/llms-full.txt holds all of them in one file.
 

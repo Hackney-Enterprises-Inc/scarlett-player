@@ -1,0 +1,66 @@
+{
+  "name": "@scarlett-player/element",
+  "version": "1.28.3",
+  "description": "<scarlett-player> custom element for Scarlett Player",
+  "type": "module",
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./define": {
+      "types": "./dist/define.d.ts",
+      "import": "./dist/define.js"
+    }
+  },
+  "sideEffects": [
+    "./dist/define.js"
+  ],
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "rimraf dist tsconfig.tsbuildinfo && tsc -p tsconfig.json && vite build && publint",
+    "test": "vitest --run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
+    "clean": "rimraf dist",
+    "lint:publish": "publint"
+  },
+  "keywords": [
+    "video",
+    "player",
+    "web-component",
+    "custom-element",
+    "scarlett",
+    "hls",
+    "streaming"
+  ],
+  "author": "The Stream Platform",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Hackney-Enterprises-Inc/scarlett-player.git",
+    "directory": "packages/element"
+  },
+  "bugs": {
+    "url": "https://github.com/Hackney-Enterprises-Inc/scarlett-player/issues"
+  },
+  "homepage": "https://scarlettplayer.com",
+  "dependencies": {
+    "@scarlett-player/core": "workspace:^",
+    "@scarlett-player/embed": "workspace:^"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "jsdom": "^24.0.0",
+    "publint": "^0.3.24",
+    "rimraf": "^5.0.5",
+    "typescript": "^5.3.3",
+    "vite": "^5.0.11",
+    "vitest": "^3.2.7"
+  }
+}

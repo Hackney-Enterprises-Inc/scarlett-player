@@ -14,6 +14,90 @@ const CAPTION_STYLE_ATTRIBUTES = [
 ] as const;
 
 /**
+ * Every attribute name `parseDataAttributes()` reads, in the order it reads
+ * them, aliases included (`src` and `href` beside `data-src`, `data-color`
+ * and `color` beside `data-brand-color`).
+ *
+ * For wrappers that mirror the embed's attributes, such as the
+ * `<scarlett-player>` element's `observedAttributes`. It only lists names; it
+ * does not change what the parser reads or how. A few are read only alongside
+ * another: the `data-analytics-api-key`, `-video-id`, `-anonymous`,
+ * `-respect-dnt` and `-batch` flags need `data-analytics-beacon-url`, and the
+ * `data-clips-*` options need `data-clips-endpoint` (which also reads
+ * `data-analytics-video-id` as its media id fallback).
+ */
+export const PARSED_ATTRIBUTES: readonly string[] = [
+  'data-src',
+  'src',
+  'href',
+  'data-type',
+  'type',
+  'data-autoplay',
+  'autoplay',
+  'data-muted',
+  'muted',
+  'data-controls',
+  'controls',
+  'data-big-play-button',
+  'big-play-button',
+  'data-gestures',
+  'gestures',
+  'data-keyboard',
+  'keyboard',
+  'data-loop',
+  'loop',
+  'data-poster',
+  'poster',
+  'data-artwork',
+  'artwork',
+  'data-title',
+  'title',
+  'data-artist',
+  'artist',
+  'data-album',
+  'album',
+  'data-share-url',
+  'share-url',
+  'data-embed-base-url',
+  'embed-base-url',
+  'data-brand-color',
+  'data-color',
+  'color',
+  'data-brand-text-color',
+  'brand-text-color',
+  'data-primary-color',
+  'data-background-color',
+  'data-width',
+  'data-height',
+  'data-aspect-ratio',
+  'data-class',
+  'data-hide-delay',
+  'data-playback-rate',
+  'data-start-time',
+  'data-playlist',
+  'data-analytics-beacon-url',
+  'data-analytics-api-key',
+  'data-analytics-video-id',
+  'data-analytics-anonymous',
+  'data-analytics-respect-dnt',
+  'data-analytics-batch',
+  'data-captions',
+  'data-captions-font-size',
+  'data-captions-color',
+  'data-captions-background-color',
+  'data-captions-background-opacity',
+  'data-captions-edge-style',
+  'data-captions-font-family',
+  'data-captions-persist-style',
+  'data-chapters',
+  'data-clips-endpoint',
+  'data-clips-csrf',
+  'data-clips-media-id',
+  'data-clips-max-duration',
+  'data-clips-min-duration',
+];
+
+/**
  * Helper to get attribute with fallback aliases
  * Tries each name in order until one is found
  */

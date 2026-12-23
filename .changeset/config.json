@@ -25,7 +25,9 @@
       "@scarlett-player/chapters",
       "@scarlett-player/gestures",
       "@scarlett-player/clips",
-      "@scarlett-player/whep"
+      "@scarlett-player/whep",
+      "@scarlett-player/element",
+      "@scarlett-player/react"
     ]
   ],
   "linked": [],

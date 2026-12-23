@@ -12,7 +12,7 @@ Mux Player is the web player Mux builds for its own video platform: it is tightl
 | Built on | Plugin-based TypeScript core | Web Components: Media Chrome and the `mux-video` element |
 | Media sources | Any URL your host serves: native files, HLS, WHEP | Mux playback IDs, or a plain `src` URL |
 | Analytics | Optional plugin that posts to your own endpoint | Mux Data, on unless `disable-tracking` is set |
-| Framework bindings | Vue 3 | Official React wrapper |
+| Framework bindings | Vue 3; React 18 and 19, and a `<scarlett-player>` custom element, since 1.29.0 | Official React wrapper |
 | Customization | Replace or omit the UI plugin; build controls on state and events | CSS variables, CSS parts and Media Chrome themes |
 
 ## Media sources and hosting
@@ -33,7 +33,7 @@ Mux Player is built from Web Components: Media Chrome for the UI and the `mux-vi
 
 You customize Mux Player with CSS variables, exposed CSS parts and Media Chrome themes, which can change the layout as well as the styling, from an inline `<template>` or a custom element. Themes are not available in the hosted `player.mux.com` iframe, which Mux states directly; that limit applies to the iframe, not to the library. [Themes](https://www.mux.com/docs/guides/player-themes), [styling reference](https://github.com/muxinc/elements/blob/main/packages/mux-player/REFERENCE.md)
 
-In Scarlett you can omit the UI packages entirely and build your own controls on the player's state and events. The first-party [Vue wrapper](../packages/vue/src/composables/useScarlettPlayer.ts) turns events and state subscriptions into Vue refs. There is no React wrapper yet; React and Web Component wrappers are on the [roadmap](../README.md#roadmap). See [Architecture](architecture.md) for the plugin model.
+In Scarlett you can omit the UI packages entirely and build your own controls on the player's state and events. The first-party [Vue wrapper](../packages/vue/src/composables/useScarlettPlayer.ts) turns events and state subscriptions into Vue refs. Since 1.29.0 Scarlett also ships a [React component and hook](../packages/react/README.md), which keep the player's state as React state, and a [`<scarlett-player>` custom element](../packages/element/README.md), configured with the same attributes as the embed. See [Architecture](architecture.md) for the plugin model.
 
 ## Packaging
 
