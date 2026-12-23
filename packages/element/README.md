@@ -238,7 +238,7 @@ defaults.
 - `getState()` - Get the current state snapshot
 - `getPlugin(name: string)` - Get a plugin instance
 - `registerPlugin(plugin: Plugin)` - Register a plugin on the current player only (use `plugins` to have it on every build)
-- `destroy()` - Destroy the current player and remove its container. Returns a promise that resolves when the player has been destroyed. The next change to an attribute or property, or reconnecting the element, builds a new player
+- `destroy()` - Destroy the current player and remove its container. Returns a promise that resolves when the player has been destroyed. The next change to an attribute or property, or reconnecting the element, builds a new player; a change or build still pending when `destroy()` is called does not
 
 Read-only state: `playing`, `paused`, `currentTime`, `duration`,
 `playbackRate`, `bufferedAmount`, `fullscreen`, `live`.

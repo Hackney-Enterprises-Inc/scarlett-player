@@ -108,6 +108,17 @@ function splitConfig(config: UseScarlettPlayerConfig): {
   };
 }
 
+/**
+ * A duration as the hook reports it. A live stream announces Infinity or NaN,
+ * in state or in its metadata event, which read as 0.
+ *
+ * @param value - The announced duration
+ * @returns It when finite, else 0
+ */
+function finiteDuration(value: number): number {
+  return Number.isFinite(value) ? value : 0;
+}
+
 /** What the component needs beyond the hook's public result. */
 export interface PlayerBinding {
   /** The hook's public result. */
@@ -129,6 +140,8 @@ export function usePlayerBinding(config: UseScarlettPlayerConfig): PlayerBinding
   const containerRef = useRef<HTMLDivElement | null>(null);
   const handlersRef = useRef<ScarlettPlayerEventHandlers>({});
   const [state, setState] = useState<PlayerState>(() => emptyState(config.volume, config.muted));
+  // The latest load() call this render has seen, handed to the controller
+  const [renderedLoad, setRenderedLoad] = useState(0);
 
   // Created once, and touching nothing until the first effect: safe in
   // render, on the server and in StrictMode's double render.
@@ -138,6 +151,9 @@ export function usePlayerBinding(config: UseScarlettPlayerConfig): PlayerBinding
     const handlers = (): ScarlettPlayerEventHandlers => handlersRef.current;
 
     const sink: ControllerSink = {
+      loading(call) {
+        setRenderedLoad(call);
+      },
       player(player) {
         if (player) {
           update({
@@ -161,8 +177,7 @@ export function usePlayerBinding(config: UseScarlettPlayerConfig): PlayerBinding
       },
       state(key, value) {
         if (key === 'duration') {
-          // HLS can write Infinity or NaN here while its event announces 0
-          update({ duration: Number.isFinite(value) ? (value as number) : 0 });
+          update({ duration: finiteDuration(value as number) });
         } else {
           update({ [key === 'buffering' ? 'isBuffering' : key]: value } as Partial<PlayerState>);
         }
@@ -203,7 +218,7 @@ export function usePlayerBinding(config: UseScarlettPlayerConfig): PlayerBinding
             break;
           case 'media:loadedmetadata': {
             const metadata = payload as { duration: number };
-            update({ duration: metadata.duration ?? 0 });
+            update({ duration: finiteDuration(metadata.duration) });
             on.onLoadedMetadata?.(metadata);
             break;
           }
@@ -257,7 +272,7 @@ export function usePlayerBinding(config: UseScarlettPlayerConfig): PlayerBinding
   // cleanup and remount build one player, and an unmount tears it down.
   useEffect(() => {
     handlersRef.current = handlers;
-    binding.controller.attach(settings, containerRef.current);
+    binding.controller.attach(settings, containerRef.current, renderedLoad);
     return () => binding.controller.detach();
   });
 

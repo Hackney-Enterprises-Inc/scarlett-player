@@ -10,7 +10,7 @@
  * state keys and emits events the way the providers do.
  */
 
-import { act, createRef } from 'react';
+import { act, createRef, useEffect, useState } from 'react';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { IPluginAPI, Plugin } from '@scarlett-player/core';
 import {
@@ -26,6 +26,7 @@ import {
   removeHarness,
   render,
   settle,
+  drain,
   finishLoad,
   srcOf,
   loads,
@@ -263,6 +264,20 @@ describe('state written without an event', () => {
     write('duration', NaN);
     expect(latest.duration).toBe(0);
   });
+
+  it('a media:loadedmetadata duration that is not a finite number reads as 0', async () => {
+    const onLoadedMetadata = vi.fn();
+    await mountHook({ onLoadedMetadata });
+
+    // As the native provider reports a live stream: state, then the event
+    for (const duration of [Infinity, NaN]) {
+      write('duration', duration);
+      emit('media:loadedmetadata', { duration });
+      expect([latest.duration, latest.progress]).toEqual([0, 0]);
+      // The callback still gets the core payload
+      expect(onLoadedMetadata).toHaveBeenLastCalledWith({ duration });
+    }
+  });
 });
 
 describe('an explicit load() stands in for a src change only in its own tick', () => {
@@ -305,5 +320,58 @@ describe('an explicit load() stands in for a src change only in its own tick', (
 
     expect(playerLoads).toEqual([SRC_A, SRC_B, SRC_B]);
     expect(srcOf(loads.at(-1)!)).toBe(SRC_B);
+  });
+
+  it('a load() that changes no state is still forgotten in a later tick', async () => {
+    const { api, rerender } = await mountComponent();
+    const load = vi.spyOn(api().player!, 'load').mockResolvedValue();
+
+    await act(() => api().load(SRC_B));
+    await settle();
+    await rerender({ src: SRC_B });
+
+    expect(load.mock.calls.map(([src]) => src)).toEqual([SRC_B, SRC_B]);
+  });
+
+  it('load(B) then src B rendered in a later task loads B once, with its options', async () => {
+    const ref = createRef<ScarlettPlayerRef>();
+    /** Each `src` once its commit's effects, the player's included, have run. */
+    const committed: string[] = [];
+    let setSrc!: (src: string) => void;
+    function Host() {
+      const [src, set] = useState(SRC_A);
+      setSrc = set;
+      useEffect(() => void committed.push(src), [src]);
+      return <ScarlettPlayer controls={false} autoplay src={src} ref={ref} />;
+    }
+    await render(<Host />);
+    await settle();
+    await finishLoad(loads.at(-1));
+    const play = vi.mocked(HTMLMediaElement.prototype.play);
+    play.mockClear();
+
+    // Outside act(), which would flush the render and its effects at once
+    const environment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    environment.IS_REACT_ACT_ENVIRONMENT = false;
+    try {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      // From a promise, not an event handler: React renders in a later task
+      await Promise.resolve().then(() => {
+        void ref.current!.load(SRC_B, { autoplay: false });
+        setSrc(SRC_B);
+      });
+      expect(committed).toEqual([SRC_A]);
+      // Any short timer set by that call fires before React gets its turn
+      vi.advanceTimersByTime(1);
+      vi.useRealTimers();
+      for (let task = 0; task < 5; task += 1) await drain();
+    } finally {
+      environment.IS_REACT_ACT_ENVIRONMENT = true;
+    }
+
+    expect(committed).toEqual([SRC_A, SRC_B]);
+    expect(playerLoads).toEqual([SRC_A, SRC_B]);
+    await finishLoad(loads.at(-1));
+    expect(play).not.toHaveBeenCalled();
   });
 });

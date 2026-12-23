@@ -156,7 +156,8 @@ reports the next video under the old ID.
 After `destroy()` through the ref, a `player.destroy()` called on the core
 player, or a build that failed, no player is built again for the same source.
 The next player is built when `src` changes (or is cleared and set again) or the
-component mounts again.
+component mounts again. `destroy()` also cancels a build still pending, such as a
+rebuild waiting for the old player.
 
 ## Events
 

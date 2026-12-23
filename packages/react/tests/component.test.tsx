@@ -11,15 +11,17 @@
  * plugin that emits core events in the event-prop case.
  */
 
-import { StrictMode, act, createRef } from 'react';
+import { StrictMode, act, createRef, useEffect } from 'react';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { IPluginAPI, Plugin } from '@scarlett-player/core';
+import { PlayerController } from '../src/controller';
 import { ScarlettPlayer, type ScarlettPlayerProps, type ScarlettPlayerRef } from '../src/index';
 import {
   installHarness,
   removeHarness,
   render,
   settle,
+  drain,
   finishLoad,
   containers,
   recordingPlugin,
@@ -633,6 +635,100 @@ describe('ref methods', () => {
     await update({ src: SRC_B, onDestroy });
     expect(constructed).toHaveLength(2);
     expect(ref.current!.player).toBe(constructed[1]);
+  });
+
+  it('destroy() while a rebuild waits for the old player cancels the rebuild', async () => {
+    const gate = deferred();
+    const log: string[] = [];
+    const plugins = () => [recordingPlugin('gate', log, gate.promise)];
+    const { div, ref, update } = await mountReady({ src: SRC_A, title: 'One', plugins });
+    await update({ src: SRC_B, title: 'One', plugins });
+    expect(constructed).toHaveLength(1);
+
+    let destroyed = false;
+    act(() => {
+      void ref.current!.destroy().then(() => {
+        destroyed = true;
+      });
+    });
+    await settle();
+    expect(destroyed).toBe(false);
+
+    gate.resolve();
+    await settle();
+    expect(destroyed).toBe(true);
+    expect(constructed).toHaveLength(1);
+    expect(containers(div())).toHaveLength(0);
+
+    await update({ src: SRC_B, title: 'One', plugins, muted: true });
+    expect(constructed).toHaveLength(1);
+    await update({ src: SRC_C, title: 'One', plugins });
+    expect(constructed).toHaveLength(2);
+  });
+
+  it('destroy() before the first build cancels it; a new source builds', async () => {
+    const ref = createRef<ScarlettPlayerRef>();
+    /** Destroys from its own effect, which runs right after the player's. */
+    function Host({ src }: { src: string }) {
+      useEffect(() => void ref.current!.destroy(), []);
+      return <ScarlettPlayer controls={false} src={src} ref={ref} />;
+    }
+    const rendered = await render(<Host src={SRC_A} />);
+    await settle();
+    expect(constructed).toHaveLength(0);
+
+    await rendered.rerender(<Host src={SRC_B} />);
+    await settle();
+    expect(constructed).toHaveLength(1);
+    expect(srcOf(loads.at(-1))).toBe(SRC_B);
+  });
+
+  it('destroy() while the factory is importing holds through a re-render', async () => {
+    const host = document.body.appendChild(document.createElement('div'));
+    const controller = new PlayerController({
+      loading() {},
+      player() {},
+      ready() {},
+      failed() {},
+      event() {},
+      state() {},
+    });
+    const settings = {
+      embed: { src: SRC_A, controls: false },
+      volume: undefined,
+      plugins: undefined,
+    };
+
+    controller.attach(settings, host, 0);
+    await Promise.resolve(); // the first reconcile: the import starts
+    void controller.destroy();
+    // A re-render before the import resolves
+    controller.detach();
+    controller.attach(settings, host, 0);
+    await drain();
+    expect(constructed).toHaveLength(0);
+
+    controller.detach();
+    await drain();
+  });
+
+  it("StrictMode: a host cleanup that calls destroy() does not stop the remount's build", async () => {
+    const ref = createRef<ScarlettPlayerRef>();
+    function Host() {
+      useEffect(() => {
+        const api = ref.current!;
+        return () => void api.destroy();
+      }, []);
+      return <ScarlettPlayer controls={false} src={SRC_A} ref={ref} />;
+    }
+    await render(
+      <StrictMode>
+        <Host />
+      </StrictMode>
+    );
+    await settle();
+
+    expect(constructed).toHaveLength(1);
   });
 
   it('a player destroyed through the core API is dropped, not rebuilt on the next render', async () => {

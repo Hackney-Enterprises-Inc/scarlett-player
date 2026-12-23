@@ -84,6 +84,13 @@ export type MirroredStateKey = (typeof MIRRORED_STATE)[number];
 /** Where the controller reports what happened. */
 export interface ControllerSink {
   /**
+   * An explicit `load()` was made: render again, so that the commit of that
+   * render can hand the number back to `attach()`.
+   *
+   * @param call - The call's number, one higher each time
+   */
+  loading(call: number): void;
+  /**
    * The current player changed: a build constructed one, or the current one
    * went away (null).
    *
@@ -125,6 +132,16 @@ interface LiveValues {
   muted: boolean;
   autoplay: boolean;
   volume: number | undefined;
+}
+
+/** A `load()` call a `src` change may still be rendering for. */
+interface ExplicitLoad {
+  /** The source it was given. */
+  src: string;
+  /** The number `loading()` got. */
+  call: number;
+  /** True once the tick the call was made in has ended. */
+  aged: boolean;
 }
 
 /** One player build. */
@@ -229,17 +246,27 @@ export class PlayerController {
   /** True while a reconcile is queued for the end of this tick. */
   #queued = false;
   /**
-   * The source of a `load()` call made in this tick, so a `src` change to it
-   * rendered with the call does not load it twice. Forgotten at the end of the
-   * tick, and by `unload()` or a failed load.
+   * The latest `load()` call, so a `src` change to its source rendered with it
+   * does not load it twice. Forgotten once its tick has ended and a commit
+   * rendered since the call has been seen (React may take several tasks to get
+   * there), and by `unload()` or a failed load.
    */
-  #explicitLoad: { src: string } | null = null;
+  #explicitLoad: ExplicitLoad | null = null;
+  /** How many `load()` calls have reached a player. */
+  #loadCalls = 0;
+  /** The latest `load()` call the committed render had seen. */
+  #renderedLoad = 0;
   /**
-   * The source whose player was destroyed by `destroy()`, from outside, or by
-   * a failed build. No player is built for it again until the source changes
-   * or is cleared, so a re-render does not rebuild what was just stopped.
+   * The source stopped by `destroy()`, a destroy from outside, or a failed
+   * build. No player is built for it again until the source changes or is
+   * cleared, so a re-render does not rebuild what was just stopped.
    */
   #haltedSource: string | null = null;
+  /**
+   * True when `destroy()` halted a source before any build work started, until
+   * the next reconcile: a `detach()` in between lifts the halt.
+   */
+  #undoableHalt = false;
   /** The embed factory, once imported. */
   #factory: FactoryModule | null = null;
   /** True while the factory is being imported. */
@@ -259,10 +286,13 @@ export class PlayerController {
    *
    * @param settings - The latest settings
    * @param host - The element the container ref points at, or null
+   * @param renderedLoad - The last `loading()` number the committed render had
+   *   seen, 0 before the first
    */
-  attach(settings: ControllerSettings, host: HTMLElement | null): void {
+  attach(settings: ControllerSettings, host: HTMLElement | null, renderedLoad: number): void {
     this.#settings = settings;
     this.#host = host;
+    this.#renderedLoad = renderedLoad;
     this.#mounted = true;
     this.#schedule();
   }
@@ -273,6 +303,12 @@ export class PlayerController {
    * unless an `attach()` comes first.
    */
   detach(): void {
+    // A StrictMode remount: React 19 runs a host's cleanup, which may call
+    // destroy(), before this one
+    if (this.#undoableHalt) {
+      this.#undoableHalt = false;
+      this.#haltedSource = null;
+    }
     this.#mounted = false;
     this.#schedule();
   }
@@ -298,11 +334,15 @@ export class PlayerController {
   async load(src: string, options?: LoadOptions): Promise<void> {
     const player = this.player;
     if (!player) return;
-    const marker = { src };
+    const marker = { src, call: ++this.#loadCalls, aged: false };
     this.#explicitLoad = marker;
-    // A timer, not the next commit: this load's own state changes can commit
-    // before the render that carries the new `src`
-    setTimeout(() => this.#forgetLoad(marker), 0);
+    setTimeout(() => {
+      marker.aged = true;
+      this.#expireLoad(marker);
+    }, 0);
+    // React batches the render this asks for with a `src` set alongside this
+    // call, so one commit brings both, however late React gets to it
+    this.#sink.loading(marker.call);
     await player.load(src, options);
     // Core reports a failed load in state rather than by rejecting
     if (this.player === player && player.getState().error) this.#forgetLoad(marker);
@@ -320,16 +360,25 @@ export class PlayerController {
   }
 
   /**
-   * Destroy the current player and remove its container. A new one is built
-   * when the source changes, or after a remount.
+   * Destroy the current player and remove its container; a build still pending
+   * does not happen. A new one is built when the source changes, or after a
+   * remount.
    *
-   * @returns Resolves when the player has been destroyed
+   * @returns Resolves when the player, and any still being torn down, has been destroyed
    */
   destroy(): Promise<void> {
-    const build = this.#build;
-    if (!build) return Promise.resolve();
-    this.#haltedSource = build.source;
-    return this.#teardown();
+    // Halting the latest source stops a commit not yet applied, and a build
+    // waiting on the factory or an old player
+    const source = sourceOf(this.#settings.embed);
+    if (this.#build || this.#teardowns.size > 0 || this.#importing) {
+      this.#haltedSource = source;
+      this.#undoableHalt = false;
+    } else if (this.#mounted && this.#haltedSource !== source) {
+      this.#haltedSource = source;
+      this.#undoableHalt = true;
+    }
+    void this.#teardown();
+    return Promise.all(this.#teardowns).then(() => {});
   }
 
   /**
@@ -337,8 +386,17 @@ export class PlayerController {
    *
    * @param marker - The load to forget
    */
-  #forgetLoad(marker: { src: string }): void {
+  #forgetLoad(marker: ExplicitLoad): void {
     if (this.#explicitLoad === marker) this.#explicitLoad = null;
+  }
+
+  /**
+   * Forget an explicit load whose tick has ended and whose render has committed.
+   *
+   * @param marker - The load
+   */
+  #expireLoad(marker: ExplicitLoad): void {
+    if (marker.aged && marker.call <= this.#renderedLoad) this.#forgetLoad(marker);
   }
 
   /** Queue one reconcile for the end of this tick, however many changes land in it. */
@@ -355,6 +413,10 @@ export class PlayerController {
   #reconcile(): void {
     const build = this.#build;
     const host = this.#mounted ? this.#host : null;
+    this.#undoableHalt = false;
+    // Kept for this pass: these settings may be the first to carry its source
+    const load = this.#explicitLoad;
+    if (load) this.#expireLoad(load);
 
     if (!host) {
       if (build) void this.#teardown();
@@ -374,7 +436,7 @@ export class PlayerController {
       if (build.host !== host) {
         void this.#teardown();
       } else if (source !== build.source) {
-        const consumed = this.#explicitLoad?.src === source;
+        const consumed = load?.src === source;
         this.#explicitLoad = null;
         const rebuild =
           !build.ready || hasPerSourceSetting(build.config) || hasPerSourceSetting(config);

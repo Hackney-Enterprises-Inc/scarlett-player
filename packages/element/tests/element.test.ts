@@ -670,6 +670,8 @@ describe('a player destroyed from outside', () => {
     void element.destroy().then(() => {
       destroyed = true;
     });
+    // destroy() drops the waiting build: only a later change builds again
+    element.muted = true;
     await drain();
     expect(destroyed).toBe(false);
 
@@ -784,6 +786,114 @@ describe('the explicit load() marker', () => {
     await drain();
 
     expect(playerLoads).toEqual([SRC_A, SRC_B]);
+  });
+});
+
+describe('nothing queued before destroy() builds after it', () => {
+  /**
+   * A ready element whose next source change rebuilds, and whose old player's
+   * teardown waits for the returned gate.
+   *
+   * @returns The element and the gate
+   */
+  async function gatedElement() {
+    const gate = deferred();
+    const log: string[] = [];
+    const element = makeElement({ src: SRC_A, 'data-title': 'One', ...QUIET });
+    element.plugins = () => [recordingPlugin('gate', log, gate.promise)];
+    document.body.appendChild(element);
+    await drain();
+    finishLoad(loads.at(-1));
+    await drain();
+    return { element, gate };
+  }
+
+  it('load() then destroy() in the same tick builds nothing', async () => {
+    const element = await readyElement({ src: SRC_A });
+
+    void element.load(SRC_B);
+    void element.destroy();
+    await drain();
+
+    expect(constructed).toHaveLength(1);
+    expect(element.player).toBeNull();
+    expect(containers(element)).toHaveLength(0);
+  });
+
+  it('a change then destroy() in the same tick builds nothing', async () => {
+    const element = await readyElement({ src: SRC_A });
+
+    element.muted = true;
+    element.src = SRC_B;
+    void element.destroy();
+    await drain();
+
+    expect(constructed).toHaveLength(1);
+    expect(containers(element)).toHaveLength(0);
+  });
+
+  it('destroy() right after connecting builds nothing until the next change', async () => {
+    const element = makeElement({ src: SRC_A, ...QUIET });
+    document.body.appendChild(element);
+    void element.destroy();
+    await drain();
+    expect(constructed).toHaveLength(0);
+
+    element.muted = true;
+    await drain();
+    expect(constructed).toHaveLength(1);
+  });
+
+  it('destroy() while a rebuild waits for the old player cancels the rebuild', async () => {
+    const { element, gate } = await gatedElement();
+    element.src = SRC_B;
+    await drain();
+    expect(constructed).toHaveLength(1);
+
+    let destroyed = false;
+    void element.destroy().then(() => {
+      destroyed = true;
+    });
+    await drain();
+    expect(destroyed).toBe(false);
+
+    gate.resolve();
+    await drain();
+    expect(destroyed).toBe(true);
+    expect(constructed).toHaveLength(1);
+    expect(containers(element)).toHaveLength(0);
+
+    element.muted = true;
+    await drain();
+    expect(constructed).toHaveLength(2);
+  });
+
+  it('a change after destroy(), with the old teardown still running, builds once it ends', async () => {
+    const { element, gate } = await gatedElement();
+    element.src = SRC_B;
+    await drain();
+
+    void element.destroy();
+    element.muted = true;
+    await drain();
+    expect(constructed).toHaveLength(1);
+
+    gate.resolve();
+    await drain();
+    expect(constructed).toHaveLength(2);
+    expect(buildsNeverOverlap()).toBe(true);
+    expect(containers(element)).toHaveLength(1);
+  });
+
+  it('a change made in the same tick after destroy() builds', async () => {
+    const element = await readyElement({ src: SRC_A });
+
+    void element.destroy();
+    element.src = SRC_B;
+    await drain();
+
+    expect(constructed).toHaveLength(2);
+    expect(srcOf(loads.at(-1))).toBe(SRC_B);
   });
 });
 

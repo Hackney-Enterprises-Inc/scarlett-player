@@ -263,6 +263,8 @@ export class ScarlettPlayerElement extends ElementBase {
   #awaitingTeardowns = false;
   /** True while a reconcile is queued for the end of this tick. */
   #queued = false;
+  /** Counts the `destroy()` calls that dropped queued work: what was queued before one does nothing. */
+  #destroys = 0;
   /** Releases this element's claim on the `display: block` stylesheet. */
   #releaseStyles: ReleaseStyles | null = null;
   /** The source of a `load()` call made this tick: the next reconcile takes it. */
@@ -662,11 +664,20 @@ export class ScarlettPlayerElement extends ElementBase {
 
   /**
    * Destroy the current player and remove its container. The next change to
-   * an attribute or property, or reconnecting the element, builds a new one.
+   * an attribute or property, or reconnecting the element, builds a new one;
+   * a change or build still pending from before this call does not.
    *
    * @returns Resolves when the player, and any still being torn down, has been destroyed
    */
   destroy(): Promise<void> {
+    // Drop the queued reconcile and any build waiting for a teardown. Not on a
+    // disconnected element: nothing builds there, and its reconcile has to run
+    if (this.isConnected) {
+      this.#destroys += 1;
+      this.#queued = false;
+      this.#awaitingTeardowns = false;
+    }
+    this.#explicitLoadSrc = null;
     this.#haltedSource = null;
     void this.#teardown();
     return Promise.all(this.#teardowns).then(() => {});
@@ -751,7 +762,10 @@ export class ScarlettPlayerElement extends ElementBase {
   #schedule(): void {
     if (this.#queued) return;
     this.#queued = true;
+    const destroys = this.#destroys;
     queueMicrotask(() => {
+      // Dropped by a destroy(); a change made after it queued its own
+      if (destroys !== this.#destroys) return;
       this.#queued = false;
       this.#reconcile();
     });
@@ -821,7 +835,9 @@ export class ScarlettPlayerElement extends ElementBase {
     if (this.#teardowns.size > 0) {
       if (this.#awaitingTeardowns) return;
       this.#awaitingTeardowns = true;
+      const destroys = this.#destroys;
       void Promise.all(this.#teardowns).then(() => {
+        if (destroys !== this.#destroys) return;
         this.#awaitingTeardowns = false;
         // Reconcile again rather than build: the values may have changed meanwhile
         this.#schedule();
@@ -869,7 +885,7 @@ export class ScarlettPlayerElement extends ElementBase {
         // A failing create destroys its own player, which `#lose` saw: that
         // is no outside destroy, so the next change tries the source again
         if (this.#haltedSource === build.source) this.#haltedSource = null;
-        this.#dispatch('error',error instanceof Error ? error : new Error(String(error)));
+        this.#dispatch('error', error instanceof Error ? error : new Error(String(error)));
       }
     );
   }
