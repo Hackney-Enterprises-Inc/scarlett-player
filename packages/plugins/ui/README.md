@@ -158,7 +158,8 @@ returns to the Caption style screen with the menu still open, so several fields
 can be set in a row; the other pickers (quality, speed, track) close the menu.
 `Default` clears the viewer's choice for that field, and Reset clears them all,
 back to the integrator's defaults. Back and Escape step up one level at a time:
-option list, Caption style, Captions, main menu.
+option list, Caption style, Captions, main menu. After a pick, keyboard focus
+returns to the row just changed.
 
 The UI finds the style methods on the `captions` plugin by shape and has no
 dependency on that package. With an older captions plugin, or none, the Style

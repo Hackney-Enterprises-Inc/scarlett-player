@@ -97,7 +97,7 @@ export function createTransport(
    * Residual 1.28.3 contract: in unbatched mode, a headers-pending post
    * accepted before the unload is suppressed by design. This includes
    * an earlier view's pending viewEnd and `finalizeView(false)`'s same-task
-   * held beacons (`flushPluginError`, `commitPendingPause`, `seekWindow.end`)
+   * held beacons (`flushPluginError` and `commitPendingPause`)
    * when `headers` is a function. Batched bodies are retained instead and the
    * final unload path sends them exactly once.
    */
