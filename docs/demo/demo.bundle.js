@@ -42904,6 +42904,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         active: index === hls.currentLevel
       }));
       api.setState("qualities", levels);
+      if (callbacks.isSessionCurrent?.() === false) return;
       api.emit("quality:levels", {
         levels: levels.map((l) => ({ id: l.id, label: l.label }))
       });
@@ -43745,11 +43746,17 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         const reason = err instanceof Error ? err.message || err.name : String(err);
         api.logger.info(`${context}: resume refused; waiting for the viewer`, { reason });
         if (el.paused) {
+          const superseded = () => session !== loadSession || !api || el !== video;
           api.setState("playing", false);
+          if (superseded()) return;
           api.setState("paused", true);
+          if (superseded()) return;
           api.setState("playbackState", stallCountable ? "paused" : "ready");
+          if (superseded()) return;
           api.setState("waiting", false);
+          if (superseded()) return;
           api.setState("buffering", false);
+          if (superseded()) return;
           syncPaused(true);
           onPausedChanged(true);
         }
@@ -44361,10 +44368,20 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
             abortPendingLoad2 = null;
           }
         };
+        const superseded = () => {
+          if (session === loadSession && api) return false;
+          resolved = true;
+          releaseAbort();
+          clearWatchdog();
+          reject(new Error("HLS load cancelled"));
+          return true;
+        };
         cleanupHlsEvents = setupHlsEventHandlers(hls, api, {
+          isSessionCurrent: () => session === loadSession,
           onManifestParsed: (_levels, manifestData) => {
             if (session !== loadSession) return;
             mediaTypeClassifier?.noteManifestParsed(manifestData);
+            if (superseded()) return;
             if (!videoEl.seeking && api?.getState("seeking")) {
               api.setState("seeking", false);
               if (stallStartedAt !== 0) {
@@ -44377,7 +44394,9 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
               clearWatchdog();
               hasPlayedContent = true;
               api?.setState("source", { src, type: "application/x-mpegURL" });
+              if (superseded()) return;
               api?.emit("media:loaded", { src, type: "application/x-mpegURL" });
+              if (superseded()) return;
               resolve2();
             }
           },
@@ -56254,6 +56273,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
     const intervalMs = typeof options.intervalMs === "number" && Number.isFinite(options.intervalMs) && options.intervalMs > 0 ? options.intervalMs : 1e4;
     const maxEvents = typeof options.maxEvents === "number" && Number.isFinite(options.maxEvents) && options.maxEvents >= 1 ? Math.floor(options.maxEvents) : 20;
     const queue = [];
+    const pendingBatches = [];
     let timer = null;
     let tokens = TOKEN_BURST;
     let lastRefillAt = now2();
@@ -56263,6 +56283,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
     let halfOpenInFlight = false;
     let batchDueAt = 0;
     let destroyed = false;
+    let unloadGeneration = 0;
     const bytes = (body) => new TextEncoder().encode(body).length;
     const bodyFor = (events, sentAt = 1e12) => `{"batch":1,"sentAt":${sentAt},"events":[${events.join(",")}]}`;
     const singleBody = (json) => (sentAt) => json.length > 2 && json.endsWith("}") ? `${json.slice(0, -1)},"sentAt":${sentAt}}` : `{"sentAt":${sentAt}}`;
@@ -56275,6 +56296,17 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       clearTimer();
       queue.length = 0;
       return true;
+    }
+    function settlePendingBatch(pendingBatch) {
+      if (!pendingBatch || pendingBatch.settled) return;
+      pendingBatch.settled = true;
+      const index = pendingBatches.indexOf(pendingBatch);
+      if (index !== -1) pendingBatches.splice(index, 1);
+    }
+    function claimPendingBatches() {
+      const batches = pendingBatches.splice(0);
+      for (const batch2 of batches) batch2.settled = true;
+      return batches;
     }
     function isCircuitOpen(t) {
       return circuitOpenUntil > 0 && t < circuitOpenUntil;
@@ -56414,19 +56446,32 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       for (const [name, value] of Object.entries(extra)) headers.set(name, value);
       return headers;
     }
-    function post(body, wasHalfOpenProbe) {
+    function post(body, wasHalfOpenProbe, pendingBatch) {
+      const acceptedAtUnloadGeneration = unloadGeneration;
       const dispatch = (extra) => {
+        if (pendingBatch?.settled) {
+          if (wasHalfOpenProbe) halfOpenInFlight = false;
+          return;
+        }
+        if (unloadGeneration !== acceptedAtUnloadGeneration) {
+          settlePendingBatch(pendingBatch);
+          if (wasHalfOpenProbe) halfOpenInFlight = false;
+          return;
+        }
         if (blocked()) {
+          settlePendingBatch(pendingBatch);
           if (wasHalfOpenProbe) halfOpenInFlight = false;
           return;
         }
         if (isCircuitOpen(now2())) {
+          settlePendingBatch(pendingBatch);
           if (wasHalfOpenProbe) halfOpenInFlight = false;
           clearTimer();
           queue.length = 0;
           return;
         }
         try {
+          settlePendingBatch(pendingBatch);
           Promise.resolve(
             fetch(config.beaconUrl, {
               method: "POST",
@@ -56470,6 +56515,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
       }
       Promise.resolve().then(() => configured()).then(dispatch).catch((error) => {
         if (blocked()) {
+          settlePendingBatch(pendingBatch);
           if (wasHalfOpenProbe) halfOpenInFlight = false;
           return;
         }
@@ -56580,10 +56626,15 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         if (first !== void 0) unit = singleBody(first);
       }
       if (!unit) return;
+      let pendingBatch;
+      if (enabled) {
+        pendingBatch = { body: unit, settled: false };
+        pendingBatches.push(pendingBatch);
+      }
       tokens -= 1;
       const wasProbe = circuitOpenUntil > 0;
       if (wasProbe) halfOpenInFlight = true;
-      post(unit, wasProbe);
+      post(unit, wasProbe, pendingBatch);
       if (!destroyed && !blocked() && !isCircuitOpen(now2()) && queue.length > 0) {
         scheduleDrain();
       }
@@ -56626,7 +56677,10 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           tokens -= 1;
           const wasProbe = circuitOpenUntil > 0;
           if (wasProbe) halfOpenInFlight = true;
-          post(singleBody(json), wasProbe);
+          const body = singleBody(json);
+          const pendingBatch = { body, settled: false };
+          pendingBatches.push(pendingBatch);
+          post(body, wasProbe, pendingBatch);
           return;
         }
         enqueue(json);
@@ -56684,11 +56738,15 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         return;
       }
       const json = safeStringify(payload);
+      unloadGeneration += 1;
       if (!enabled) {
+        clearTimer();
+        queue.length = 0;
         unload(singleBody(json));
         return;
       }
       clearTimer();
+      for (const pendingBatch of claimPendingBatches()) unload(pendingBatch.body);
       if (queue.length > 0 && bytes(bodyFor([...queue, json])) > MAX_BATCH_BYTES) {
         while (queue.length > 0) {
           const unit = popBatchUnit(QUEUE_MAX);
@@ -60549,7 +60607,7 @@ ${indent}src: ${tsString(config.src)},`;
   }
 
   // demo/demo.ts
-  var VERSION = true ? "1.28.2" : "dev";
+  var VERSION = true ? "1.28.3" : "dev";
   window.SCARLETT_VERSION = VERSION;
   var VIDEO_DURATION_SECONDS = 634;
   var CAPTIONS_VTT_EN = `WEBVTT

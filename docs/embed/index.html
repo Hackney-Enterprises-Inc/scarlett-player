@@ -46,7 +46,7 @@
       <a href="../#start">Get started</a>
       <a class="github" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player" target="_blank" rel="noopener">GitHub ↗</a>
     </nav>
-    <span class="version-badge" id="version">v1.28.2</span>
+    <span class="version-badge" id="version">v1.28.3</span>
   </header>
 
   <main id="main" class="docs wrap">
@@ -336,11 +336,24 @@ colour through the Blade component&#39;s <code>brand-color</code> attribute or a
 keeps the two jobs publishing byte-identical files and lets a failed upload be
 retried with &quot;Re-run failed jobs&quot;. A local publish is the same script:</p>
 <pre tabindex="0"><code class="language-bash">doppler run -- ./scripts/upload-cdn.sh 1.11.1</code></pre>
-<p>The script ends by checking the CDN against the origin: the versioned file
-must carry the version, and a cache-busted <code>latest/</code> must have the same ETag.
-The edge&#39;s own copy of <code>latest/</code> is reported but never failed on, because it
-is written with a one-hour <code>max-age</code> and turns over on its own. The same
-check runs on its own, without credentials, for any published version:</p>
+<p>The script ends by checking what it wrote, in two steps. First each storage
+target&#39;s own endpoint is queried directly (<code>aws s3api head-object</code>): the
+<code>v&lt;version&gt;/</code> and <code>latest/</code> copies of <code>embed.umd.cjs</code> on Backblaze B2 and on
+stor-dtw-01 must carry the same ETag, so a publish that reached only one
+target — or missed <code>latest/</code> on one of them — fails instead of passing behind
+the CDN. Then the CDN is checked against the origin: the versioned file must
+carry the version, and a cache-busted <code>latest/</code> must have the same ETag. The
+edge&#39;s own copy of <code>latest/</code> is reported but never failed on, because it is
+written with a one-hour <code>max-age</code> and turns over on its own.</p>
+<p>Two gaps remain by design: comparing two ETags inside the same bucket cannot
+catch a wrong-but-writable bucket (both keys would be wrong the same way), and
+the per-target check probes only those two keys, so head-object permission on
+the other artifacts stays unverified. Both are stated in the script&#39;s
+comments.</p>
+<p>The CDN check also runs on its own, without credentials, for any published
+version — <code>VERIFY_ONLY=1</code> exits before the credential handling and never
+touches the storage APIs, so the per-target <code>head-object</code> calls are skipped
+along with it:</p>
 <pre tabindex="0"><code class="language-bash">VERIFY_ONLY=1 ./scripts/upload-cdn.sh 1.16.1</code></pre>
 <h3 id="layout"><a class="anchor" href="#layout">Layout</a></h3>
 <pre tabindex="0"><code>assets.thestreamplatform.com/scarlett-player/
@@ -522,7 +535,7 @@ after a build, if you touched the manifest or the embed build</li>
       <a href="https://www.npmjs.com/package/@scarlett-player/core">npm ↗</a>
       <a href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/LICENSE">MIT license</a>
       <a href="../llms.txt" title="The documentation as Markdown, for AI coding agents">llms.txt</a>
-      <a id="release" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/releases/tag/v1.28.2">v1.28.2</a>
+      <a id="release" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/releases/tag/v1.28.3">v1.28.3</a>
     </div>
   </footer>
 </body>
