@@ -189,6 +189,131 @@ describe('HLS plugin lifecycle', () => {
       expect(created[1].instance.startLoad).not.toHaveBeenCalled();
       expect(created[0].instance.startLoad).not.toHaveBeenCalled();
     });
+
+    /**
+     * HEI-SCARLETT-131 (card 122): core's setState() notifies subscribers
+     * synchronously, so a listener can replace the load from inside the
+     * manifest-parsed callback itself. The replaced load's continuation must
+     * stop at that boundary: no state writes, no `media:loaded` for the
+     * abandoned source, and its promise still settles.
+     */
+    it('stops a load superseded by a listener of its own source write', async () => {
+      await plugin.init(api);
+
+      let replacement: Promise<void> | null = null;
+      let superseded = false;
+      /** State writes recorded from the moment A's load was replaced. */
+      const postSupersedeWrites: Array<[string, unknown]> = [];
+      /** Emits recorded from the moment A's load was replaced. */
+      const postSupersedeEmits: Array<[string, unknown]> = [];
+      (api.setState as ReturnType<typeof vi.fn>).mockImplementation((key: string, value: unknown) => {
+        if (superseded) postSupersedeWrites.push([key, value]);
+        if (key === 'source' && !superseded) {
+          // The `source` write notifies synchronously: this listener replaces
+          // A while A's own manifest callback is still running
+          replacement = plugin.loadSource(SRC_B);
+          replacement.catch(() => {});
+          superseded = true;
+        }
+      });
+      (api.emit as ReturnType<typeof vi.fn>).mockImplementation((event: string, value: unknown) => {
+        if (superseded) postSupersedeEmits.push([event, value]);
+      });
+
+      const rejectionA = vi.fn();
+      const promiseA = plugin.loadSource(SRC_A);
+      promiseA.catch(rejectionA);
+      await flush();
+      expect(created).toHaveLength(1);
+
+      fireManifest(created[0]);
+      await flush();
+
+      // A's continuation may neither announce nor write state past the replace
+      expect(postSupersedeEmits).toEqual([]);
+      expect(postSupersedeWrites.filter(([key]) => key === 'source')).toEqual([]);
+      // The replaced load settles: no hanging promise
+      expect(rejectionA).toHaveBeenCalled();
+
+      // B owns the pipeline: its manifest lands on B's instance and wins
+      fireManifest(created[1]);
+      await flush();
+      await expect(replacement).resolves.toBeUndefined();
+      expect(api.setState).toHaveBeenCalledWith('source', {
+        src: SRC_B,
+        type: 'application/x-mpegURL',
+      });
+      expect(api.emit).toHaveBeenCalledWith('media:loaded', {
+        src: SRC_B,
+        type: 'application/x-mpegURL',
+      });
+    });
+
+    /**
+     * HEI-SCARLETT-131 (card 122): the other mid-parse boundary - the media
+     * type classifier's publish runs before the seeking write and the settle
+     * block, so a listener there replaces A even earlier in the callback.
+     */
+    it('stops a load superseded by the media-type write during its parse', async () => {
+      await plugin.init(api);
+      // A's manifest arrives while core still considers the element mid-seek,
+      // so a stale continuation's `seeking` write would be visible state
+      (api.getState as ReturnType<typeof vi.fn>).mockImplementation((key: string) => {
+        if (key === 'live') return false;
+        if (key === 'seeking') return true;
+        return undefined;
+      });
+
+      let replacement: Promise<void> | null = null;
+      let superseded = false;
+      /** State writes recorded from the moment A's load was replaced. */
+      const postSupersedeWrites: Array<[string, unknown]> = [];
+      /** Emits recorded from the moment A's load was replaced. */
+      const postSupersedeEmits: Array<[string, unknown]> = [];
+      (api.setState as ReturnType<typeof vi.fn>).mockImplementation((key: string, value: unknown) => {
+        if (superseded) postSupersedeWrites.push([key, value]);
+        if (key === 'mediaType' && value === 'video' && !superseded) {
+          // The classifier's publish notifies synchronously: this listener
+          // replaces A while A's own manifest callback is still running
+          replacement = plugin.loadSource(SRC_B);
+          replacement.catch(() => {});
+          superseded = true;
+        }
+      });
+      (api.emit as ReturnType<typeof vi.fn>).mockImplementation((event: string, value: unknown) => {
+        if (superseded) postSupersedeEmits.push([event, value]);
+      });
+
+      const rejectionA = vi.fn();
+      const promiseA = plugin.loadSource(SRC_A);
+      promiseA.catch(rejectionA);
+      await flush();
+      expect(created).toHaveLength(1);
+
+      // fireManifest() sends no media flags, and the classifier only
+      // publishes for a manifest that carries them: pass them through directly
+      created[0].handlers['hlsManifestParsed']?.('hlsManifestParsed', {
+        levels: created[0].instance.levels,
+        audio: false,
+        video: true,
+      });
+      await flush();
+
+      // A's continuation may neither write state nor announce past the replace
+      expect(postSupersedeWrites.filter(([key]) => key === 'seeking')).toEqual([]);
+      expect(postSupersedeWrites.filter(([key]) => key === 'source')).toEqual([]);
+      expect(postSupersedeEmits).toEqual([]);
+      // The replaced load settles: no hanging promise
+      expect(rejectionA).toHaveBeenCalled();
+
+      fireManifest(created[1]);
+      await flush();
+      await expect(replacement).resolves.toBeUndefined();
+      expect(api.setState).toHaveBeenCalledWith('source', {
+        src: SRC_B,
+        type: 'application/x-mpegURL',
+      });
+    });
   });
 
   describe('load watchdog', () => {

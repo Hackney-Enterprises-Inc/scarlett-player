@@ -854,6 +854,15 @@ export function createHLSPluginWith(
    * `playback:blocked` (reserved for core `playback:play` commands) or a
    * synthetic `playback:pause`.
    *
+   * Each state write notifies subscribers synchronously, and a listener
+   * reacting to one may start a replacement load, a provider switch or a
+   * destroy. Load and element ownership are therefore rechecked after every
+   * write and before the pause bookkeeping, the same guard the sibling resume
+   * paths use: when superseded mid-refusal, the abandoned resume stops there,
+   * so it never overwrites the superseder's state nor runs `syncPaused()` and
+   * `onPausedChanged()` - and its pause-release timer - for a session it no
+   * longer owns.
+   *
    * @param session - `loadSession` active when the reload began
    * @param context - Log prefix identifying which reload site tried to resume
    * @param media - Optional element override (defaults to active `video`)
@@ -872,11 +881,21 @@ export function createHLSPluginWith(
       const reason = err instanceof Error ? (err.message || err.name) : String(err);
       api.logger.info(`${context}: resume refused; waiting for the viewer`, { reason });
       if (el.paused) {
+        // Each write runs listeners that may start something else: a
+        // replacement load, switch or destroy supersedes the refusal, and the
+        // abandoned resume must not write over it or release for it
+        const superseded = (): boolean =>
+          session !== loadSession || !api || el !== video;
         api.setState('playing', false);
+        if (superseded()) return;
         api.setState('paused', true);
+        if (superseded()) return;
         api.setState('playbackState', stallCountable ? 'paused' : 'ready');
+        if (superseded()) return;
         api.setState('waiting', false);
+        if (superseded()) return;
         api.setState('buffering', false);
+        if (superseded()) return;
         syncPaused(true);
         onPausedChanged(true);
       }
@@ -1935,7 +1954,22 @@ export function createHLSPluginWith(
     });
   };
 
-  /** Load source using hls.js */
+  /**
+   * Load a source through the hls.js pipeline.
+   *
+   * Wires the video handlers, the media-type classifier and the hls.js event
+   * map, then returns the pipeline load. Every event callback bails when its
+   * session is stale, and the manifest-parsed callback additionally rechecks
+   * ownership after each synchronous notification inside it (the media-type
+   * publish, the `source` write, the `media:loaded` emit): a subscriber of
+   * any of those may call `loadSource()` or `destroy()` mid-callback, and a
+   * superseded load then rejects its own promise - by that point its abort
+   * hook has been released, so nothing else would settle it.
+   *
+   * @param src - Source URL to load
+   * @returns Resolves once the manifest has parsed; rejects when the load
+   *          fails or is superseded by a newer load, a switch or destroy
+   */
   const loadWithHlsJs = async (src: string): Promise<void> => {
     const session = loadSession;
 
@@ -2006,16 +2040,39 @@ export function createHLSPluginWith(
         }
       };
 
+      // A listener notified below (the media-type classifier's publish, the
+      // `source` write, the `media:loaded` emit) may call loadSource() or
+      // destroy() synchronously - core notifies subscribers inline. That
+      // replacement tears this pipeline down, but by the settle block the
+      // abort hook is already released, so its cleanup cannot reject this
+      // promise for us: every notification is re-checked and a superseded
+      // load settles here, mirroring the native path's superseded() in
+      // fetchNative()'s onLoaded.
+      const superseded = (): boolean => {
+        if (session === loadSession && api) return false;
+        resolved = true;
+        releaseAbort();
+        clearWatchdog();
+        reject(new Error('HLS load cancelled'));
+        return true;
+      };
+
       // Setup hls.js event handlers. Every callback bails when the session
       // is stale: a queued event from a torn-down pipeline (the real analog
       // is an in-flight worker message) must not write state, arm timers,
-      // or settle promises against the current session.
+      // or settle promises against the current session. onManifestParsed
+      // re-checks after each synchronous notification it makes, because a
+      // subscriber of that notification can replace this load mid-callback.
       cleanupHlsEvents = setupHlsEventHandlers(hls, api, {
+        isSessionCurrent: () => session === loadSession,
         onManifestParsed: (_levels, manifestData) => {
           if (session !== loadSession) return;
           // hls.js knows whether the manifest yielded video before a frame is
           // decoded; that beats waiting for intrinsic dimensions on a phone.
           mediaTypeClassifier?.noteManifestParsed(manifestData);
+          // The classifier publishes synchronously: a subscriber of that
+          // write may already have replaced this load
+          if (superseded()) return;
           if (!videoEl.seeking && api?.getState('seeking')) {
             api.setState('seeking', false);
             if (stallStartedAt !== 0) {
@@ -2028,7 +2085,13 @@ export function createHLSPluginWith(
             clearWatchdog();
             hasPlayedContent = true;
             api?.setState('source', { src, type: 'application/x-mpegURL' });
+            // The `source` write notifies synchronously: a subscriber of it
+            // may already have replaced this load
+            if (superseded()) return;
             api?.emit('media:loaded', { src, type: 'application/x-mpegURL' });
+            // Same for the emit: a listener that replaces the load here
+            // leaves this promise pending unless it settles here
+            if (superseded()) return;
             resolve();
           }
         },

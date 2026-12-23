@@ -233,23 +233,36 @@ describe('embed lock-screen metadata', () => {
     });
   });
 
-  afterEach(async () => {
-    await destroy?.();
-    destroy = undefined;
-    delete (navigator as unknown as Record<string, unknown>).mediaSession;
-    vi.unstubAllGlobals();
-    vi.restoreAllMocks();
-    // Sweep every timer this test started, so none can fire after the jsdom
-    // environment is torn down. A handle is only dropped here, never when its
-    // callback runs, so a timer that already fired is still cleared harmlessly.
-    for (const handle of trackedTimers) {
-      clearTimeout(handle);
-      trackedTimers.delete(handle);
+  // One lock-screen teardown — what the inline afterEach did: destroy the
+  // player, restore the jsdom scaffolding, sweep the tracked timers. Named as
+  // a function so a test can drive the exact sequence the hook runs.
+  async function teardownLockScreen(): Promise<void> {
+    try {
+      await destroy?.();
+    } finally {
+      destroy = undefined;
+      delete (navigator as unknown as Record<string, unknown>).mediaSession;
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+      // Sweep every timer this test started, so none can fire after the jsdom
+      // environment is torn down. A handle is only dropped here, never when its
+      // callback runs, so a timer that already fired is still cleared harmlessly.
+      // In the finally so a rejecting destroy cannot skip it: the rejection
+      // still surfaces, but no timer leaks past the sweep. The old post-sweep
+      // `expect(trackedTimers.size).toBe(0)` is gone — the sweep deletes every
+      // handle it iterates, so it could never fail; the falsifiable check that
+      // the sweep actually ran lives in the "sweeps tracked timers even when
+      // destroy rejects" case, which drives this function with a rejecting
+      // destroy and asserts its scheduled handle is gone.
+      for (const handle of trackedTimers) {
+        clearTimeout(handle);
+        trackedTimers.delete(handle);
+      }
     }
-    expect(
-      trackedTimers.size,
-      `uncancelled tracked timers left pending: ${trackedTimers.size}`
-    ).toBe(0);
+  }
+
+  afterEach(async () => {
+    await teardownLockScreen();
   });
 
   async function audioEmbed(config: Record<string, unknown>) {
@@ -358,5 +371,24 @@ describe('embed lock-screen metadata', () => {
     destroy = () => player!.destroy();
 
     expect(lockScreen()).toMatchObject({ title: 'Two' });
+  });
+
+  it('sweeps tracked timers even when destroy rejects', async () => {
+    // A destroy handle that rejects models the race test's null-player path:
+    // player.destroy() blowing up mid-teardown. Drive the exact teardown the
+    // afterEach runs. The rejection must surface (it is not swallowed), and
+    // the sweep must still clear the handle this test scheduled — only the
+    // sweep loop deletes from the registry, so membership is its effect.
+    const handle = scheduleTracked(() => {}, 60_000);
+    destroy = () => Promise.reject(new Error('destroy failed'));
+
+    await expect(teardownLockScreen()).rejects.toThrow('destroy failed');
+
+    // The drive already consumed destroy; leave the hook a clean run of its own.
+    destroy = undefined;
+    expect(
+      trackedTimers.has(handle),
+      'tracked-timer sweep did not run after destroy rejected'
+    ).toBe(false);
   });
 });

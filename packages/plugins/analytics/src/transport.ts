@@ -18,6 +18,11 @@ export interface BatchEnvelope {
   events: BeaconPayload[];
 }
 
+interface PendingBatchBody {
+  body: (sentAt: number) => string;
+  settled: boolean;
+}
+
 /** Optional injectable clock and random source for deterministic transport testing. */
 export interface TransportRuntime {
   /** Epoch/monotonic clock in milliseconds; defaults to `Date.now`. */
@@ -64,6 +69,8 @@ export function createTransport(
 
   /** Queued events, each serialized when the transport accepted it. */
   const queue: string[] = [];
+  /** Batched bodies removed from the queue but still waiting for asynchronous headers. */
+  const pendingBatches: PendingBatchBody[] = [];
   let timer: ReturnType<typeof setTimeout> | null = null;
   let tokens = TOKEN_BURST;
   let lastRefillAt = now();
@@ -73,6 +80,28 @@ export function createTransport(
   let halfOpenInFlight = false;
   let batchDueAt = 0;
   let destroyed = false;
+  /**
+   * Raised by any `sendUnload()` call that reaches the send, not only a
+   * final viewEnd: once the guards pass (not destroyed/blocked, no
+   * `customBeacon`, circuit not open) the generation increments
+   * unconditionally, including for non-viewEnd payloads such as
+   * `finalizeView(false)`'s held trailing seek arriving via `emitUnload` ->
+   * `sendUnloadBeacon('seeking')`. An unbatched post captures the generation
+   * when accepted and is suppressed if its dispatch is deferred past a later
+   * unload; if `beforeSend` then drops the viewEnd, earlier unbatched posts
+   * still waiting on headers are suppressed even though no viewEnd went out.
+   * A post accepted after the unload - a bfcache-restored or cancelled-unload
+   * page's new view on this same transport - captures the current generation
+   * and dispatches normally.
+   *
+   * Residual 1.28.3 contract: in unbatched mode, a headers-pending post
+   * accepted before the unload is suppressed by design. This includes
+   * an earlier view's pending viewEnd and `finalizeView(false)`'s same-task
+   * held beacons (`flushPluginError`, `commitPendingPause`, `seekWindow.end`)
+   * when `headers` is a function. Batched bodies are retained instead and the
+   * final unload path sends them exactly once.
+   */
+  let unloadGeneration = 0;
 
   const bytes = (body: string) => new TextEncoder().encode(body).length;
   // Events are snapshotted as JSON when accepted, so a caller mutating a
@@ -97,6 +126,21 @@ export function createTransport(
     clearTimer();
     queue.length = 0;
     return true;
+  }
+
+  /** Settle a retained batched body so it can neither dispatch nor unload twice. */
+  function settlePendingBatch(pendingBatch: PendingBatchBody | undefined): void {
+    if (!pendingBatch || pendingBatch.settled) return;
+    pendingBatch.settled = true;
+    const index = pendingBatches.indexOf(pendingBatch);
+    if (index !== -1) pendingBatches.splice(index, 1);
+  }
+
+  /** Claim retained batched bodies for the unload path, preventing a later duplicate dispatch. */
+  function claimPendingBatches(): PendingBatchBody[] {
+    const batches = pendingBatches.splice(0);
+    for (const batch of batches) batch.settled = true;
+    return batches;
   }
 
   /** Whether the circuit breaker cooldown is currently active. */
@@ -265,20 +309,43 @@ export function createTransport(
    *
    * @param body - Factory building the request body from the wire `sentAt`.
    * @param wasHalfOpenProbe - Whether this request is the single half-open probe.
+   * @param pendingBatch - Retained batched body that the unload path may claim.
    */
-  function post(body: (sentAt: number) => string, wasHalfOpenProbe: boolean): void {
+  function post(
+    body: (sentAt: number) => string,
+    wasHalfOpenProbe: boolean,
+    pendingBatch?: PendingBatchBody
+  ): void {
+    const acceptedAtUnloadGeneration = unloadGeneration;
     const dispatch = (extra: Record<string, string>) => {
+      if (pendingBatch?.settled) {
+        // The final unload path already claimed and sent this batched body.
+        if (wasHalfOpenProbe) halfOpenInFlight = false;
+        return;
+      }
+      if (unloadGeneration !== acceptedAtUnloadGeneration) {
+        // An unbatched post was accepted before a final unload and resolved
+        // afterwards, so it is suppressed by design (no beacon follows a view's
+        // unload). A post accepted after the unload captured the current
+        // generation and dispatches normally.
+        settlePendingBatch(pendingBatch);
+        if (wasHalfOpenProbe) halfOpenInFlight = false;
+        return;
+      }
       if (blocked()) {
+        settlePendingBatch(pendingBatch);
         if (wasHalfOpenProbe) halfOpenInFlight = false;
         return;
       }
       if (isCircuitOpen(now())) {
+        settlePendingBatch(pendingBatch);
         if (wasHalfOpenProbe) halfOpenInFlight = false;
         clearTimer();
         queue.length = 0;
         return;
       }
       try {
+        settlePendingBatch(pendingBatch);
         Promise.resolve(
           fetch(config.beaconUrl, {
             method: 'POST',
@@ -325,6 +392,7 @@ export function createTransport(
       .then(dispatch)
       .catch((error) => {
         if (blocked()) {
+          settlePendingBatch(pendingBatch);
           if (wasHalfOpenProbe) halfOpenInFlight = false;
           return;
         }
@@ -363,6 +431,8 @@ export function createTransport(
 
   /**
    * Stamp each unload attempt independently, including the keepalive fallback.
+   * This sends without changing the unload generation; only a `sendUnload()`
+   * call that reaches the send raises it.
    *
    * @param body - Factory building the request body from the wire `sentAt`.
    */
@@ -455,10 +525,15 @@ export function createTransport(
       if (first !== undefined) unit = singleBody(first);
     }
     if (!unit) return;
+    let pendingBatch: PendingBatchBody | undefined;
+    if (enabled) {
+      pendingBatch = { body: unit, settled: false };
+      pendingBatches.push(pendingBatch);
+    }
     tokens -= 1;
     const wasProbe = circuitOpenUntil > 0;
     if (wasProbe) halfOpenInFlight = true;
-    post(unit, wasProbe);
+    post(unit, wasProbe, pendingBatch);
     if (!destroyed && !blocked() && !isCircuitOpen(now()) && queue.length > 0) {
       scheduleDrain();
     }
@@ -508,7 +583,10 @@ export function createTransport(
         tokens -= 1;
         const wasProbe = circuitOpenUntil > 0;
         if (wasProbe) halfOpenInFlight = true;
-        post(singleBody(json), wasProbe);
+        const body = singleBody(json);
+        const pendingBatch: PendingBatchBody = { body, settled: false };
+        pendingBatches.push(pendingBatch);
+        post(body, wasProbe, pendingBatch);
         return;
       }
       enqueue(json);
@@ -544,7 +622,7 @@ export function createTransport(
     }
   }
 
-  /** Flush at most one bounded unit over the unload transport. */
+  /** Flush at most one bounded unit over the unload transport without raising the generation. */
   function flushUnload(): void {
     if (destroyed || blocked()) return;
     if (config.customBeacon) return;
@@ -564,7 +642,11 @@ export function createTransport(
   }
 
   /**
-   * Unload the pending queue and final payload, splitting before 60,000 bytes.
+   * Send the final payload on the unload transport. Batched mode first sends
+   * any batched body already removed from the queue while waiting for headers,
+   * then drains the pending queue and the payload as bounded units, splitting
+   * before 60,000 bytes; unbatched mode discards the pending queue and the
+   * drain timer and sends only the final payload.
    *
    * @param payload - Final event payload to transport.
    */
@@ -580,11 +662,15 @@ export function createTransport(
       return;
     }
     const json = safeStringify(payload);
+    unloadGeneration += 1;
     if (!enabled) {
+      clearTimer();
+      queue.length = 0;
       unload(singleBody(json));
       return;
     }
     clearTimer();
+    for (const pendingBatch of claimPendingBatches()) unload(pendingBatch.body);
     if (queue.length > 0 && bytes(bodyFor([...queue, json])) > MAX_BATCH_BYTES) {
       while (queue.length > 0) {
         const unit = popBatchUnit(QUEUE_MAX);

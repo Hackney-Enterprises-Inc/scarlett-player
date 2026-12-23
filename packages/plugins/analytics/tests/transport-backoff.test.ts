@@ -64,6 +64,235 @@ describe('transport rate limit, queue cap, backoff, circuit breaker, and destroy
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('drops queued unbatched beacons and cancels the drain timer on sendUnload(viewEnd)', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'test' });
+    const t = makeTransport();
+
+    for (let i = 0; i < 16; i++) {
+      t.send(makePayload({ seq: i }));
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(15);
+    expect(vi.getTimerCount()).toBe(1);
+
+    t.sendUnload(makePayload({ event: 'viewEnd', seq: 'final' }));
+    expect(vi.getTimerCount()).toBe(0);
+    expect(fetchMock).toHaveBeenCalledTimes(16);
+    expect(bodies().filter((body) => body.event === 'viewEnd')).toHaveLength(1);
+    expect(bodies()[15]?.seq).toBe('final');
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(fetchMock).toHaveBeenCalledTimes(16);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('suppresses a headers-pending seeking beacon that resolves after sendUnload(viewEnd) (R1-B3)', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'test' });
+    // One controlled headers promise shared by every headers() call: the seeking
+    // post() defers on it, while unloadHeaders() drops the promise result, so
+    // the viewEnd goes out without waiting for it.
+    let resolveHeaders!: (h: Record<string, string>) => void;
+    const pendingHeaders = new Promise<Record<string, string>>((resolve) => {
+      resolveHeaders = resolve;
+    });
+    const t = makeTransport({ headers: () => pendingHeaders });
+
+    // Seeking beacon accepted with tokens available: post() is deferred on headers().
+    t.send(makePayload({ event: 'seeking', seq: 'seek' }));
+    await Promise.resolve(); // headers() consumed; the post is still headers-pending.
+    expect(fetchMock).toHaveBeenCalledTimes(0);
+
+    // Page unload: viewEnd goes out immediately through the unload transport.
+    t.sendUnload(makePayload({ event: 'viewEnd', seq: 'final' }));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(bodies()[0]?.event).toBe('viewEnd');
+
+    // Headers resolve after the unload: the late seeking dispatch must be suppressed.
+    resolveHeaders({ Authorization: 'Bearer token' });
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(bodies().map((b) => b.event)).toEqual(['viewEnd']);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('dispatches beacons accepted after sendUnload(viewEnd) when a bfcache-restored page resumes on the same transport (R2-B1)', () => {
+    vi.stubGlobal('navigator', { userAgent: 'test' });
+    const t = makeTransport();
+
+    // Open view: two beacons accepted and dispatched immediately, pre-unload.
+    t.send(makePayload({ event: 'playRequest', seq: 'pre-1' }));
+    t.send(makePayload({ event: 'heartbeat', seq: 'pre-2' }));
+
+    // Page unload: the view's viewEnd goes out; the transport must not close for good.
+    t.sendUnload(makePayload({ event: 'viewEnd', seq: 'end' }));
+    expect(bodies().map((b) => b.event)).toEqual(['playRequest', 'heartbeat', 'viewEnd']);
+
+    // A page restored from bfcache (or whose beforeunload was cancelled) resumes
+    // on the SAME transport: its new view's beacons are accepted AFTER the unload
+    // and must reach the wire.
+    t.send(makePayload({ event: 'viewStart', seq: 'post-1' }));
+    t.send(makePayload({ event: 'playRequest', seq: 'post-2' }));
+    t.send(makePayload({ event: 'heartbeat', seq: 'post-3' }));
+
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+    expect(bodies().map((b) => b.seq)).toEqual(['pre-1', 'pre-2', 'end', 'post-1', 'post-2', 'post-3']);
+    expect(bodies().map((b) => b.event)).toEqual([
+      'playRequest',
+      'heartbeat',
+      'viewEnd',
+      'viewStart',
+      'playRequest',
+      'heartbeat',
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('suppresses only the headers-pending post accepted before sendUnload and dispatches the one accepted after (R2-B1)', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'test' });
+    // One controlled headers promise shared by every headers() call: the pre-unload
+    // post() defers on it, while unloadHeaders() drops the promise result.
+    let resolveHeaders!: (h: Record<string, string>) => void;
+    const pendingHeaders = new Promise<Record<string, string>>((resolve) => {
+      resolveHeaders = resolve;
+    });
+    const t = makeTransport({ headers: () => pendingHeaders });
+
+    // Pre-unload seeking beacon accepted with tokens available: post() is headers-pending.
+    t.send(makePayload({ event: 'seeking', seq: 'seek' }));
+    await Promise.resolve();
+    expect(fetchMock).toHaveBeenCalledTimes(0);
+
+    // Page unload: viewEnd goes out immediately without waiting for headers.
+    t.sendUnload(makePayload({ event: 'viewEnd', seq: 'final' }));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(bodies()[0]?.event).toBe('viewEnd');
+
+    // A resumed page's new-view beacon is accepted AFTER the unload and must dispatch.
+    t.send(makePayload({ event: 'viewStart', seq: 'resume' }));
+
+    // Headers settle: only the post-unload beacon reaches the wire.
+    resolveHeaders({ Authorization: 'Bearer token' });
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(bodies().map((b) => b.seq)).toEqual(['final', 'resume']);
+    expect(bodies().map((b) => b.event)).toEqual(['viewEnd', 'viewStart']);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps a batched in-flight envelope exactly once when sendUnload races its headers', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'test' });
+    let resolveHeaders!: (h: Record<string, string>) => void;
+    const pendingHeaders = new Promise<Record<string, string>>((resolve) => {
+      resolveHeaders = resolve;
+    });
+    const t = makeTransport({ batch: { maxEvents: 10 }, headers: () => pendingHeaders });
+
+    t.send(makePayload({ seq: 'pending' }));
+    t.flush();
+    await Promise.resolve(); // headers() consumed; the batched envelope is still headers-pending.
+    expect(fetchMock).toHaveBeenCalledTimes(0);
+
+    t.sendUnload(makePayload({ event: 'viewEnd', seq: 'final' }));
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(bodies().flatMap((body) => body.events.map((event: { seq: string }) => event.seq))).toEqual([
+      'pending',
+      'final',
+    ]);
+
+    resolveHeaders({ Authorization: 'Bearer token' });
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(bodies().flatMap((body) => body.events.map((event: { seq: string }) => event.seq))).toEqual([
+      'pending',
+      'final',
+    ]);
+  });
+
+  it('delivers an earlier viewEnd from a batched headers-pending envelope exactly once at unload', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'test' });
+    let resolveHeaders!: (h: Record<string, string>) => void;
+    const pendingHeaders = new Promise<Record<string, string>>((resolve) => {
+      resolveHeaders = resolve;
+    });
+    const t = makeTransport({ batch: { maxEvents: 10 }, headers: () => pendingHeaders });
+
+    t.send(makePayload({ event: 'viewEnd', seq: 'earlier-view' }));
+    await Promise.resolve(); // headers() consumed; the earlier view's viewEnd is still headers-pending.
+    expect(fetchMock).toHaveBeenCalledTimes(0);
+
+    t.sendUnload(makePayload({ event: 'viewEnd', seq: 'current-view' }));
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(bodies().flatMap((body) => body.events.map((event: { seq: string }) => event.seq))).toEqual([
+      'earlier-view',
+      'current-view',
+    ]);
+
+    resolveHeaders({ Authorization: 'Bearer token' });
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(bodies().flatMap((body) => body.events.map((event: { seq: string }) => event.seq))).toEqual([
+      'earlier-view',
+      'current-view',
+    ]);
+  });
+
+  it('keeps a permitted headers-pending batch when flushUnload is the no-final-viewEnd fallback', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'test' });
+    let resolveHeaders!: (h: Record<string, string>) => void;
+    const pendingHeaders = new Promise<Record<string, string>>((resolve) => {
+      resolveHeaders = resolve;
+    });
+    const t = makeTransport({ batch: { maxEvents: 10 }, headers: () => pendingHeaders });
+
+    t.send(makePayload({ seq: 'pending' }));
+    t.flush();
+    await Promise.resolve(); // headers() consumed; the batched envelope is still headers-pending.
+    t.send(makePayload({ seq: 'queued' }));
+
+    // This is the fallback used when beforeSend drops the final viewEnd: flush the
+    // queued unit without asserting a final unload generation.
+    t.flushUnload();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(bodies()[0]?.events.map((event: { seq: string }) => event.seq)).toEqual(['queued']);
+
+    resolveHeaders({ Authorization: 'Bearer token' });
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(bodies().flatMap((body) => body.events.map((event: { seq: string }) => event.seq))).toEqual([
+      'queued',
+      'pending',
+    ]);
+  });
+
+  it('does not duplicate a synchronously dispatched batched envelope during sendUnload', () => {
+    vi.stubGlobal('navigator', { userAgent: 'test' });
+    const t = makeTransport({ batch: { maxEvents: 10 } });
+
+    t.send(makePayload({ seq: 'already-on-wire' }));
+    t.flush();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(bodies()[0]?.events.map((event: { seq: string }) => event.seq)).toEqual(['already-on-wire']);
+
+    t.sendUnload(makePayload({ event: 'viewEnd', seq: 'final' }));
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(bodies().flatMap((body) => body.events.map((event: { seq: string }) => event.seq))).toEqual([
+      'already-on-wire',
+      'final',
+    ]);
+  });
+
   it('clamps backward clock jumps to >= 0 without NaN or runaway burst', async () => {
     let clock = 20_000;
     const t = makeTransport({}, () => false, { now: () => clock });
