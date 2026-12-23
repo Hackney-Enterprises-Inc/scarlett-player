@@ -1,5 +1,13 @@
 # @scarlett-player/analytics
 
+## 1.28.3
+
+### Patch Changes
+
+- [#152](https://github.com/Hackney-Enterprises-Inc/scarlett-player/pull/152) [`06905dd`](https://github.com/Hackney-Enterprises-Inc/scarlett-player/commit/06905dd3ee9e3d810bb7c5919db4985721921181) Thanks [@alexhackney](https://github.com/alexhackney)! - An unbatched `sendUnload()` now discards queued overflow beacons and cancels the drain timer before sending the final `viewEnd`, so a cancelled page unload or a BFCache-restored page can no longer flush older beacons after the view has ended.
+
+- [#152](https://github.com/Hackney-Enterprises-Inc/scarlett-player/pull/152) [`06905dd`](https://github.com/Hackney-Enterprises-Inc/scarlett-player/commit/06905dd3ee9e3d810bb7c5919db4985721921181) Thanks [@alexhackney](https://github.com/alexhackney)! - Batched analytics beacons already in flight now survive page unload exactly once on the final unload send. When the final unload payload itself is dropped, a headers-pending batch survives only while the page stays alive and is lost if the page terminates. Unbatched headers-pending beacons accepted before a final unload—including an earlier view's pending viewEnd and same-task held beacons—remain suppressed by design.
+
 ## 1.28.2
 
 ### Patch Changes

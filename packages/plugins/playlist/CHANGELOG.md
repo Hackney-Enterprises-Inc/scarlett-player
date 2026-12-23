@@ -1,5 +1,7 @@
 # @scarlett-player/playlist
 
+## 1.28.3
+
 ## 1.28.2
 
 ## 1.28.1

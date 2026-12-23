@@ -1,5 +1,7 @@
 # @scarlett-player/audio-ui
 
+## 1.28.3
+
 ## 1.28.2
 
 ### Patch Changes
