@@ -2404,6 +2404,169 @@ describe('SettingsMenu - caption style', () => {
       ),
     ).toHaveLength(9);
   });
+
+  describe('focus after picking an option', () => {
+    /**
+     * Mount attached to the document and open one field's option list, with
+     * the focus scheduled on the way there already run.
+     *
+     * @param row - Field row label
+     */
+    async function openOptions(row: string): Promise<void> {
+      mount(plugin);
+      // Attached: focus() is a no-op on a detached element.
+      document.body.appendChild(el);
+      clickRow('Captions');
+      clickRow('Style');
+      clickRow(row);
+      await nextFrame();
+    }
+
+    /**
+     * @param label - Row label text
+     * @returns The chevron row carrying the label in the open panel
+     */
+    function rowFor(label: string): HTMLElement {
+      return Array.from(el.querySelectorAll<HTMLElement>('.sp-settings-panel__row')).find(
+        (r) => r.querySelector('.sp-settings-panel__label')?.textContent === label
+      )!;
+    }
+
+    /** @returns The Back header of the open sub-panel. */
+    const header = (): HTMLElement => el.querySelector<HTMLElement>('.sp-settings-panel__header')!;
+
+    const press = (key: string): void => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+    };
+
+    it.each(STYLE_GROUPS)('focuses the %s row', async (row, _field, value) => {
+      await openOptions(row);
+
+      clickItem(String(value));
+      await nextFrame();
+
+      expect(document.activeElement).toBe(rowFor(row));
+    });
+
+    it('focuses the row after picking Default', async () => {
+      plugin.setCaptionStyle({ color: 'red' });
+      await openOptions('Text color');
+
+      clickItem('default');
+      await nextFrame();
+
+      expect(document.activeElement).toBe(rowFor('Text color'));
+    });
+
+    it('reaches the next row with one ArrowDown', async () => {
+      await openOptions('Text size');
+      clickItem('150');
+      await nextFrame();
+
+      press('ArrowDown');
+
+      expect(document.activeElement).toBe(rowFor('Text color'));
+    });
+
+    it('still focuses the Back header on Escape out of an option list', async () => {
+      await openOptions('Text size');
+
+      press('Escape');
+      await nextFrame();
+
+      expect(menu.getPanel()).toBe('caption-style');
+      expect(document.activeElement).toBe(header());
+    });
+
+    it('focuses the first item when the field row is not there', async () => {
+      await openOptions('Text size');
+      // The style API goes away, so the screen renders with its header only.
+      api.getPlugin.mockImplementation(() => null);
+
+      clickItem('150');
+      await nextFrame();
+
+      expect(document.activeElement).toBe(header());
+    });
+
+    it('focuses the rebuilt row after an outside style change before the frame', async () => {
+      await openOptions('Text size');
+      clickItem('150');
+      const before = rowFor('Text size');
+
+      plugin.setCaptionStyle({ color: 'red' });
+      menu.update();
+      const after = rowFor('Text size');
+      await nextFrame();
+
+      expect(after).not.toBe(before);
+      expect(document.activeElement).toBe(after);
+    });
+
+    it('leaves focus on the gear when the menu closes before the frame', async () => {
+      await openOptions('Text size');
+      clickItem('150');
+
+      menu.close();
+      await nextFrame();
+
+      expect(document.activeElement).toBe(el.querySelector('.sp-settings__btn'));
+    });
+
+    it('leaves focus on an outside element clicked before the frame', async () => {
+      const outside = document.createElement('button');
+      document.body.appendChild(outside);
+      try {
+        await openOptions('Text size');
+        clickItem('150');
+
+        outside.focus();
+        outside.click();
+        await nextFrame();
+
+        expect(menu.isMenuOpen()).toBe(false);
+        expect(document.activeElement).toBe(outside);
+      } finally {
+        outside.remove();
+      }
+    });
+
+    it('focuses only the latest row when a same-frame round trip supersedes the pending frame', async () => {
+      await openOptions('Text size');
+      const focus = vi.spyOn(HTMLElement.prototype, 'focus');
+      try {
+        // Pick, open another field's list and pick again, all before the frame.
+        clickItem('150');
+        clickRow('Text color');
+        clickItem('red');
+        await nextFrame();
+
+        expect(focus).toHaveBeenCalledTimes(1);
+        expect(focus.mock.contexts[0]).toBe(rowFor('Text color'));
+        expect(document.activeElement).toBe(rowFor('Text color'));
+      } finally {
+        focus.mockRestore();
+      }
+    });
+
+    it('focuses the first item of a screen opened before the frame', async () => {
+      await openOptions('Text size');
+      const focus = vi.spyOn(HTMLElement.prototype, 'focus');
+      try {
+        clickItem('150');
+
+        clickRow('Text color');
+        await nextFrame();
+
+        expect(menu.getPanel()).toBe('caption-style:color');
+        expect(focus).toHaveBeenCalledTimes(1);
+        expect(focus.mock.contexts[0]).toBe(header());
+        expect(document.activeElement).toBe(header());
+      } finally {
+        focus.mockRestore();
+      }
+    });
+  });
 });
 
 describe("SettingsMenu - checked state announcements", () => {
