@@ -1,6 +1,6 @@
 # Scarlett Player
 
-> Open-source, plugin-based video and audio player for the web, written in TypeScript: HLS adaptive streaming, native formats, WHEP live playback, captions, chapters, clips and casting, with a Vue wrapper and a CDN embed. Published to npm as @scarlett-player/* packages, all at one version (currently 1.28.3). MIT licensed.
+> Open-source, plugin-based video and audio player for the web, written in TypeScript: HLS adaptive streaming, native formats, WHEP live playback, captions, chapters, clips and casting, with a Vue wrapper, a React component and hook, a <scarlett-player> custom element and a CDN embed. Published to npm as @scarlett-player/* packages, all at one version (currently 1.29.0). MIT licensed.
 
 # Scarlett Player - Architecture
 
@@ -19,6 +19,8 @@ ever carried a `plugin-` prefix), the name here is the one the code uses.
 |  Host application                                             |
 |    createPlayer(options) -> ScarlettPlayer                    |
 |    or the Vue wrapper (@scarlett-player/vue)                  |
+|    or the React component (@scarlett-player/react)            |
+|    or the custom element (@scarlett-player/element)           |
 |    or the CDN embed (@scarlett-player/embed)                  |
 +------------------------------+--------------------------------+
                                |
@@ -89,12 +91,14 @@ controls.
 
 ## Packages
 
-Nineteen packages, all published at one version by a fixed Changesets group.
+Twenty-one packages, all published at one version by a fixed Changesets group.
 
 | Path | Package |
 |---|---|
 | `packages/core` | `@scarlett-player/core` |
 | `packages/vue` | `@scarlett-player/vue` |
+| `packages/react` | `@scarlett-player/react` |
+| `packages/element` | `@scarlett-player/element` |
 | `packages/embed` | `@scarlett-player/embed` |
 | `packages/plugins/hls` | `@scarlett-player/hls` |
 | `packages/plugins/native` | `@scarlett-player/native` |
@@ -113,7 +117,9 @@ Nineteen packages, all published at one version by a fixed Changesets group.
 | `packages/plugins/chromecast` | `@scarlett-player/chromecast` |
 | `packages/plugins/analytics` | `@scarlett-player/analytics` |
 
-There is no React package and no presets package. Every directory under
+The React component and hook (`@scarlett-player/react`, since 1.29.0) and the
+custom element are both built on the embed's factory
+(`@scarlett-player/embed/factory`). There is no presets package. Every directory under
 `packages/plugins/` is one of the sixteen plugin packages above; the empty
 placeholder directories that used to sit beside them were deleted on
 2026-09-02. A name under `packages/plugins/` means a package only when it has a
@@ -920,8 +926,8 @@ caused state to drift from the element.
 
 ## Build and distribution
 
-- `@scarlett-player/core`, `@scarlett-player/vue` and `@scarlett-player/embed`
-  build with Vite; every plugin builds with tsup and emits its own declarations
+- `@scarlett-player/core`, `@scarlett-player/vue`, `@scarlett-player/react`,
+  `@scarlett-player/element` and `@scarlett-player/embed` build with Vite; every plugin builds with tsup and emits its own declarations
   through `dts: true` in its `tsup.config.ts`, which also `define`s the
   package's own version for `src/version.ts`. Core's build is
   `rimraf dist tsconfig.tsbuildinfo && tsc && vite build`: `tsc` emits
@@ -938,7 +944,7 @@ caused state to drift from the element.
 - The playlist plugin registers its control-bar controls through
   `void import('@scarlett-player/ui')` and logs and continues when the UI package
   is absent, which is what makes it work headless.
-- Versioning is Changesets in fixed mode: all nineteen packages share one
+- Versioning is Changesets in fixed mode: all twenty-one packages share one
   version number.
 
 ## Testing
@@ -1574,6 +1580,29 @@ before it calls `create()`; a failed import is not fatal.
 Laravel hosts can use the Composer package's embed page instead of building a
 player page themselves - see the Laravel integration below.
 
+### Wrappers (npm, for apps with a bundler)
+
+Apps that bundle their own JavaScript can build the same player without the CDN
+files:
+
+- **`<scarlett-player>` custom element** (`@scarlett-player/element`, since
+  1.29.0): reads the same attributes as the drop-in script, updates `src`,
+  `poster`, `muted`, `autoplay` and `volume` on the running player, and
+  dispatches the player's events on the element. Import
+  `@scarlett-player/element/define` to register the tag. npm only; see the
+  [element README](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/element/README.md).
+- **React** (`@scarlett-player/react`, since 1.29.0): the `<ScarlettPlayer>`
+  component, with a ref, and the `useScarlettPlayer()` hook take the same
+  settings as props in camelCase, update `src`, `poster`, `muted`, `autoplay`
+  and `volume` on the running player, and pass the player's events to callback
+  props such as `onTimeUpdate`. The server renders a plain `<div>`. React 18 and
+  19, npm only; see the [React README](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/react/README.md).
+- **Factory** (`@scarlett-player/embed/factory`): `createEmbed(container,
+  config)` builds one player from the same config, with no global and no
+  auto-init. The element and the React package are built on it; see the embed README's
+  [Factory](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/embed/README.md#factory-npm-for-bundlers-and-wrappers)
+  section.
+
 ---
 
 ## Laravel integration
@@ -1800,7 +1829,7 @@ pnpm --filter @scarlett-player/embed typecheck
 ## Releasing
 
 The embed package releases with everything else: it is in the fixed Changesets
-group, so it ships the same version number as the other eighteen packages.
+group, so it ships the same version number as the other twenty packages.
 Merging a changeset to `main` releases it in the same workflow run: the
 packages are versioned on `main`, published to npm through trusted publishing
 (OIDC, no token), tagged, and the CDN upload described above runs. Versions are never bumped by hand and
@@ -2262,7 +2291,7 @@ nothing about Node 24 needs working around.
 ### Releasing
 
 Merging a pull request with a changeset to `main` is the release; there is no
-release PR to approve. `release.yml` versions all nineteen packages together,
+release PR to approve. `release.yml` versions all twenty-one packages together,
 commits `chore: release packages` to `main`, runs the full gate, then publishes
 each package to npm through trusted publishing (OIDC, no token), tags
 `v<version>`, creates the GitHub release, and uploads the embed bundles to the
@@ -2504,7 +2533,7 @@ liveRegion.textContent = 'Video playing';
 ## Version Guidelines
 
 **Semantic Versioning** (SemVer), applied through Changesets in fixed mode: all
-nineteen packages share one version number, so a release publishes them
+twenty-one packages share one version number, so a release publishes them
 together even where a package did not change.
 
 - MAJOR: Breaking changes
@@ -2557,9 +2586,9 @@ Scarlett Player replaced Video.js as the player behind [The Stream Platform](htt
 | Streaming formats | HLS (hls.js, or native HLS for AirPlay and browsers without MSE), native files, WHEP | HLS and DASH through VHS, bundled in the default v8 build |
 | DRM | Not shipped (planned) | Through `videojs-contrib-eme` |
 | WHEP (WebRTC) | First-party provider | Third-party plugins only |
-| Framework bindings | Vue 3 | v10: React components and HTML custom elements |
+| Framework bindings | Vue 3; React 18 and 19, and a `<scarlett-player>` custom element, since 1.29.0 | v10: React components and HTML custom elements |
 | TypeScript | Written in TypeScript | v8 ships type declarations; v10 announces first-class TypeScript support |
-| Plugins | 19 first-party packages | A [plugin directory](https://legacy.videojs.org/plugins/); 381 npm packages carry the `videojs-plugin` keyword (September 22, 2026) |
+| Plugins | 21 first-party packages (since 1.29.0) | A [plugin directory](https://legacy.videojs.org/plugins/); 381 npm packages carry the `videojs-plugin` keyword (September 22, 2026) |
 
 ## Architecture and framework integration
 
@@ -2567,7 +2596,7 @@ Video.js v8 uses a player, component and plugin model. Its React guide imports `
 
 Video.js v10 splits state, media and UI into separate parts, with composable features and optional skins. It ships React hooks and components and HTML custom elements. Its installation guide says the framework guides "use the HTML custom elements until we add first-party Vue and Svelte packages." Modular composition and TypeScript support are therefore not things only Scarlett offers. [v10 announcement](https://videojs.org/blog/videojs-v10-beta-hello-world-again), [v10 installation](https://videojs.org/docs/framework/react/how-to/installation)
 
-Scarlett keeps each state key in its own signal and gives every plugin an instance-specific API with state, events, the container and a logger. Its [Vue composable](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/vue/src/composables/useScarlettPlayer.ts) turns events and state subscriptions into Vue refs without polling. There is no first-party React package yet; a React wrapper and a Web Component wrapper are on the [roadmap](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/README.md#roadmap). The player always needs a DOM container, even when you leave out its UI plugin. See [Architecture](https://scarlettplayer.com/architecture/index.md) for the full design.
+Scarlett keeps each state key in its own signal and gives every plugin an instance-specific API with state, events, the container and a logger. Its [Vue composable](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/vue/src/composables/useScarlettPlayer.ts) turns events and state subscriptions into Vue refs without polling. Since 1.29.0 it also ships a first-party [React component and hook](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/react/README.md), which keep the player's state as React state, and a [`<scarlett-player>` custom element](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/element/README.md), configured with the same attributes as the embed. The player always needs a DOM container, even when you leave out its UI plugin. See [Architecture](https://scarlettplayer.com/architecture/index.md) for the full design.
 
 ## Streaming capabilities
 
@@ -2585,7 +2614,7 @@ Video.js v8 has its core-only build, and the v10 announcement describes much sma
 
 ## Which to choose
 
-Scarlett is worth evaluating if you build in Vue and want first-party WHEP playback, viewer clipping, QoE analytics sent to your own endpoint, and a typed plugin API in one set of packages. Video.js is the safer choice if you depend on DASH, EME-based DRM or existing Video.js plugins, all of which you would have to replace to move. React teams should compare Video.js v10's first-party React API with the custom integration Scarlett currently needs.
+Scarlett is worth evaluating if you build in Vue and want first-party WHEP playback, viewer clipping, QoE analytics sent to your own endpoint, and a typed plugin API in one set of packages. Video.js is the safer choice if you depend on DASH, EME-based DRM or existing Video.js plugins, all of which you would have to replace to move. React teams should compare Video.js v10's first-party React API with Scarlett's React component and hook, available since 1.29.0.
 
 Neither license removes the work of integrating and maintaining a player. Also compare the Apache-2.0 and MIT terms for the exact packages you would ship.
 
@@ -2609,7 +2638,7 @@ Mux Player is the web player Mux builds for its own video platform: it is tightl
 | Built on | Plugin-based TypeScript core | Web Components: Media Chrome and the `mux-video` element |
 | Media sources | Any URL your host serves: native files, HLS, WHEP | Mux playback IDs, or a plain `src` URL |
 | Analytics | Optional plugin that posts to your own endpoint | Mux Data, on unless `disable-tracking` is set |
-| Framework bindings | Vue 3 | Official React wrapper |
+| Framework bindings | Vue 3; React 18 and 19, and a `<scarlett-player>` custom element, since 1.29.0 | Official React wrapper |
 | Customization | Replace or omit the UI plugin; build controls on state and events | CSS variables, CSS parts and Media Chrome themes |
 
 ## Media sources and hosting
@@ -2630,7 +2659,7 @@ Mux Player is built from Web Components: Media Chrome for the UI and the `mux-vi
 
 You customize Mux Player with CSS variables, exposed CSS parts and Media Chrome themes, which can change the layout as well as the styling, from an inline `<template>` or a custom element. Themes are not available in the hosted `player.mux.com` iframe, which Mux states directly; that limit applies to the iframe, not to the library. [Themes](https://www.mux.com/docs/guides/player-themes), [styling reference](https://github.com/muxinc/elements/blob/main/packages/mux-player/REFERENCE.md)
 
-In Scarlett you can omit the UI packages entirely and build your own controls on the player's state and events. The first-party [Vue wrapper](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/vue/src/composables/useScarlettPlayer.ts) turns events and state subscriptions into Vue refs. There is no React wrapper yet; React and Web Component wrappers are on the [roadmap](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/README.md#roadmap). See [Architecture](https://scarlettplayer.com/architecture/index.md) for the plugin model.
+In Scarlett you can omit the UI packages entirely and build your own controls on the player's state and events. The first-party [Vue wrapper](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/vue/src/composables/useScarlettPlayer.ts) turns events and state subscriptions into Vue refs. Since 1.29.0 Scarlett also ships a [React component and hook](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/react/README.md), which keep the player's state as React state, and a [`<scarlett-player>` custom element](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/element/README.md), configured with the same attributes as the embed. See [Architecture](https://scarlettplayer.com/architecture/index.md) for the plugin model.
 
 ## Packaging
 
@@ -2665,7 +2694,7 @@ Bitmovin Player is a commercial SDK with a modular build, broad format and DRM s
 | DRM | Not shipped (planned) | Widevine, PlayReady, FairPlay, PrimeTime, ClearKey |
 | Advertising | None | VAST and VMAP tags, Google IMA, Bitmovin's own ad module, server-guided ad insertion (HLS Interstitials) |
 | Viewer clipping, watermark overlay | First-party plugins | Not part of the player API we reviewed |
-| TypeScript and frameworks | Written in TypeScript; first-party Vue 3 wrapper | Ships TypeScript definitions |
+| TypeScript and frameworks | Written in TypeScript; first-party Vue 3 wrapper; a React component and hook, and a `<scarlett-player>` custom element, since 1.29.0 | Ships TypeScript definitions |
 
 ## Modularity and payload
 
@@ -2691,7 +2720,7 @@ Scarlett ships first-party packages for some focused workflows:
 
 Bitmovin's [UI framework](https://github.com/bitmovin/bitmovin-player-ui) is a separate, MIT-licensed project that you can customize or replace. Setting `ui: false` in the player configuration turns off the default UI so you can supply your own. [UI styling demo](https://bitmovin.com/demos/player-ui-styling)
 
-The `bitmovin-player` npm package ships TypeScript definitions. Scarlett is written in TypeScript and gives every plugin an instance-specific API, plus a first-party [Vue wrapper](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/vue/src/composables/useScarlettPlayer.ts). Both players need a DOM container. See [Architecture](https://scarlettplayer.com/architecture/index.md) for Scarlett's plugin model.
+The `bitmovin-player` npm package ships TypeScript definitions. Scarlett is written in TypeScript and gives every plugin an instance-specific API, plus a first-party [Vue wrapper](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/vue/src/composables/useScarlettPlayer.ts) and, since 1.29.0, a [React component and hook](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/react/README.md) and a [`<scarlett-player>` custom element](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/element/README.md). Both players need a DOM container. See [Architecture](https://scarlettplayer.com/architecture/index.md) for Scarlett's plugin model.
 
 ## Licensing and cost
 

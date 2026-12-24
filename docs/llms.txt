@@ -1,6 +1,6 @@
 # Scarlett Player
 
-> Open-source, plugin-based video and audio player for the web, written in TypeScript: HLS adaptive streaming, native formats, WHEP live playback, captions, chapters, clips and casting, with a Vue wrapper and a CDN embed. Published to npm as @scarlett-player/* packages, all at one version (currently 1.28.3). MIT licensed.
+> Open-source, plugin-based video and audio player for the web, written in TypeScript: HLS adaptive streaming, native formats, WHEP live playback, captions, chapters, clips and casting, with a Vue wrapper, a React component and hook, a <scarlett-player> custom element and a CDN embed. Published to npm as @scarlett-player/* packages, all at one version (currently 1.29.0). MIT licensed.
 
 Every guide and comparison below is also a web page at the same path without `index.md`. https://scarlettplayer.com/llms-full.txt holds all of them in one file.
 
@@ -37,6 +37,8 @@ Every guide and comparison below is also a web page at the same path without `in
 - [@scarlett-player/gestures](https://github.com/Hackney-Enterprises-Inc/scarlett-player/tree/main/packages/plugins/gestures): Gestures - double-tap left/right to seek with accumulation, tap to toggle controls, touch only
 - [@scarlett-player/clips](https://github.com/Hackney-Enterprises-Inc/scarlett-player/tree/main/packages/plugins/clips): Clips - two-handle in/out range selection, loop preview, submission through a host callback or a built-in POST. VOD only in v1; the player captures the range, the server produces the clip
 - [@scarlett-player/vue](https://github.com/Hackney-Enterprises-Inc/scarlett-player/tree/main/packages/vue): Vue 3 - `<ScarlettPlayer>` component + `useScarlettPlayer()` composable
+- [@scarlett-player/element](https://github.com/Hackney-Enterprises-Inc/scarlett-player/tree/main/packages/element): Web Component - `<scarlett-player>` custom element built on the embed factory, configured with the embed's attributes; npm only
+- [@scarlett-player/react](https://github.com/Hackney-Enterprises-Inc/scarlett-player/tree/main/packages/react): React 18/19 - `<ScarlettPlayer>` component with a ref + `useScarlettPlayer()` hook, built on the embed factory; server-render safe, npm only
 - [@scarlett-player/embed](https://github.com/Hackney-Enterprises-Inc/scarlett-player/tree/main/packages/embed): CDN embed - auto-init via data attributes, UMD + ESM bundles, video/audio/full entry points
 
 ## Optional

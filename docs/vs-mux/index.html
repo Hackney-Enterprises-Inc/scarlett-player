@@ -46,7 +46,7 @@
       <a href="../#start">Get started</a>
       <a class="github" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player" target="_blank" rel="noopener">GitHub ↗</a>
     </nav>
-    <span class="version-badge" id="version">v1.28.3</span>
+    <span class="version-badge" id="version">v1.29.0</span>
   </header>
 
   <main id="main" class="docs wrap">
@@ -98,7 +98,7 @@
 </tr>
 <tr>
 <td>Framework bindings</td>
-<td>Vue 3</td>
+<td>Vue 3; React 18 and 19, and a <code>&lt;scarlett-player&gt;</code> custom element, since 1.29.0</td>
 <td>Official React wrapper</td>
 </tr>
 <tr>
@@ -116,7 +116,7 @@
 <h2 id="ui-and-framework-integration"><a class="anchor" href="#ui-and-framework-integration">UI and framework integration</a></h2>
 <p>Mux Player is built from Web Components: Media Chrome for the UI and the <code>mux-video</code> element for playback and Mux Data. <code>@mux/mux-player</code> 3.13.4 depends on <code>media-chrome</code>, <code>@mux/mux-video</code>, <code>@mux/playback-core</code> and <code>player.style</code>, and ships TypeScript declarations. <code>@mux/mux-player-react</code> is Mux&#39;s official React wrapper at the same version. <a href="https://www.mux.com/docs/guides/player-faqs">Architecture FAQ</a>, <a href="https://github.com/muxinc/elements/blob/main/packages/mux-player/package.json">manifest</a>, <a href="https://www.mux.com/docs/guides/player-api-reference/react">React API</a></p>
 <p>You customize Mux Player with CSS variables, exposed CSS parts and Media Chrome themes, which can change the layout as well as the styling, from an inline <code>&lt;template&gt;</code> or a custom element. Themes are not available in the hosted <code>player.mux.com</code> iframe, which Mux states directly; that limit applies to the iframe, not to the library. <a href="https://www.mux.com/docs/guides/player-themes">Themes</a>, <a href="https://github.com/muxinc/elements/blob/main/packages/mux-player/REFERENCE.md">styling reference</a></p>
-<p>In Scarlett you can omit the UI packages entirely and build your own controls on the player&#39;s state and events. The first-party <a href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/vue/src/composables/useScarlettPlayer.ts">Vue wrapper</a> turns events and state subscriptions into Vue refs. There is no React wrapper yet; React and Web Component wrappers are on the <a href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/README.md#roadmap">roadmap</a>. See <a href="../architecture/">Architecture</a> for the plugin model.</p>
+<p>In Scarlett you can omit the UI packages entirely and build your own controls on the player&#39;s state and events. The first-party <a href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/vue/src/composables/useScarlettPlayer.ts">Vue wrapper</a> turns events and state subscriptions into Vue refs. Since 1.29.0 Scarlett also ships a <a href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/react/README.md">React component and hook</a>, which keep the player&#39;s state as React state, and a <a href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/element/README.md"><code>&lt;scarlett-player&gt;</code> custom element</a>, configured with the same attributes as the embed. See <a href="../architecture/">Architecture</a> for the plugin model.</p>
 <h2 id="packaging"><a class="anchor" href="#packaging">Packaging</a></h2>
 <p>Scarlett&#39;s plugins are separate packages, so an application build includes only the ones it imports. The <a href="../embed/">embed</a> builds are the exception: each bundles a fixed set of plugins, whether or not a page uses them all. We have not compared equivalent builds of Scarlett and Mux Player, so this page does not say which is smaller or starts faster.</p>
 <h2 id="which-to-choose"><a class="anchor" href="#which-to-choose">Which to choose</a></h2>
@@ -142,7 +142,7 @@
       <a href="https://www.npmjs.com/package/@scarlett-player/core">npm ↗</a>
       <a href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/LICENSE">MIT license</a>
       <a href="../llms.txt" title="The documentation as Markdown, for AI coding agents">llms.txt</a>
-      <a id="release" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/releases/tag/v1.28.3">v1.28.3</a>
+      <a id="release" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/releases/tag/v1.29.0">v1.29.0</a>
     </div>
   </footer>
 </body>

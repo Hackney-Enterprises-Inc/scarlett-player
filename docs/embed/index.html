@@ -46,7 +46,7 @@
       <a href="../#start">Get started</a>
       <a class="github" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player" target="_blank" rel="noopener">GitHub ↗</a>
     </nav>
-    <span class="version-badge" id="version">v1.28.3</span>
+    <span class="version-badge" id="version">v1.29.0</span>
   </header>
 
   <main id="main" class="docs wrap">
@@ -276,6 +276,27 @@ before it calls <code>create()</code>; a failed import is not fatal.</p>
 &gt;&lt;/iframe&gt;</code></pre>
 <p>Laravel hosts can use the Composer package&#39;s embed page instead of building a
 player page themselves - see the Laravel integration below.</p>
+<h3 id="wrappers-npm-for-apps-with-a-bundler"><a class="anchor" href="#wrappers-npm-for-apps-with-a-bundler">Wrappers (npm, for apps with a bundler)</a></h3>
+<p>Apps that bundle their own JavaScript can build the same player without the CDN
+files:</p>
+<ul>
+<li><strong><code>&lt;scarlett-player&gt;</code> custom element</strong> (<code>@scarlett-player/element</code>, since
+1.29.0): reads the same attributes as the drop-in script, updates <code>src</code>,
+<code>poster</code>, <code>muted</code>, <code>autoplay</code> and <code>volume</code> on the running player, and
+dispatches the player&#39;s events on the element. Import
+<code>@scarlett-player/element/define</code> to register the tag. npm only; see the
+<a href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/element/README.md">element README</a>.</li>
+<li><strong>React</strong> (<code>@scarlett-player/react</code>, since 1.29.0): the <code>&lt;ScarlettPlayer&gt;</code>
+component, with a ref, and the <code>useScarlettPlayer()</code> hook take the same
+settings as props in camelCase, update <code>src</code>, <code>poster</code>, <code>muted</code>, <code>autoplay</code>
+and <code>volume</code> on the running player, and pass the player&#39;s events to callback
+props such as <code>onTimeUpdate</code>. The server renders a plain <code>&lt;div&gt;</code>. React 18 and
+19, npm only; see the <a href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/react/README.md">React README</a>.</li>
+<li><strong>Factory</strong> (<code>@scarlett-player/embed/factory</code>): <code>createEmbed(container, config)</code> builds one player from the same config, with no global and no
+auto-init. The element and the React package are built on it; see the embed README&#39;s
+<a href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/embed/README.md#factory-npm-for-bundlers-and-wrappers">Factory</a>
+section.</li>
+</ul>
 <hr>
 <h2 id="laravel-integration"><a class="anchor" href="#laravel-integration">Laravel integration</a></h2>
 <p>For Laravel 12/13 on PHP 8.3+, install
@@ -501,7 +522,7 @@ pnpm --filter @scarlett-player/embed typecheck</code></pre>
 <hr>
 <h2 id="releasing"><a class="anchor" href="#releasing">Releasing</a></h2>
 <p>The embed package releases with everything else: it is in the fixed Changesets
-group, so it ships the same version number as the other eighteen packages.
+group, so it ships the same version number as the other twenty packages.
 Merging a changeset to <code>main</code> releases it in the same workflow run: the
 packages are versioned on <code>main</code>, published to npm through trusted publishing
 (OIDC, no token), tagged, and the CDN upload described above runs. Versions are never bumped by hand and
@@ -535,7 +556,7 @@ after a build, if you touched the manifest or the embed build</li>
       <a href="https://www.npmjs.com/package/@scarlett-player/core">npm ↗</a>
       <a href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/LICENSE">MIT license</a>
       <a href="../llms.txt" title="The documentation as Markdown, for AI coding agents">llms.txt</a>
-      <a id="release" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/releases/tag/v1.28.3">v1.28.3</a>
+      <a id="release" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/releases/tag/v1.29.0">v1.29.0</a>
     </div>
   </footer>
 </body>

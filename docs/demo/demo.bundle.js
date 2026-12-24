@@ -40088,6 +40088,11 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         constructor(api) {
           this.isOpen = false;
           this.currentPanel = "main";
+          /**
+           * Frame handle of the focus {@link SettingsMenu.scheduleFocus} left pending,
+           * or 0 when none is. A newer request cancels the pending frame first.
+           */
+          this.pendingFocusFrame = 0;
           this.lastQualitiesJson = "";
           this.lastSpeedAvailable = true;
           /**
@@ -40342,26 +40347,30 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         toggle() {
           this.isOpen ? this.close() : this.open();
         }
+        /** Open the menu on the main panel and schedule focus into it. */
         open() {
           this.isOpen = true;
           this.currentPanel = "main";
           this.renderMainPanel();
           this.panel.classList.add("sp-settings-panel--open");
           this.btn.setAttribute("aria-expanded", "true");
-          this.focusFirstItem();
+          this.scheduleFocus();
         }
         /**
          * Close the panel.
          *
          * Choosing an item tears down the row that had focus, which drops focus to
          * `<body>` and strands keyboard viewers outside the player entirely. Hand it
-         * back to the button that opened the menu instead.
+         * back to the button that opened the menu instead. A focus frame left
+         * pending is canceled, so it cannot fire after the menu closed.
          *
          * @param restoreFocus - Return focus to the gear button. The outside-click
          *   handler passes false, so a click elsewhere is not pulled back into the bar.
          */
         close(restoreFocus = true) {
           const wasOpen = this.isOpen;
+          cancelAnimationFrame(this.pendingFocusFrame);
+          this.pendingFocusFrame = 0;
           this.isOpen = false;
           this.currentPanel = "main";
           this.panel.classList.remove("sp-settings-panel--open");
@@ -40370,10 +40379,17 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
             this.btn.focus();
           }
         }
-        showPanel(panel) {
+        /**
+         * Switch to a panel, render it and schedule focus into it.
+         *
+         * @param panel - Panel to show
+         * @param focusSelector - Item to focus instead of the first, see
+         *   {@link SettingsMenu.scheduleFocus}
+         */
+        showPanel(panel, focusSelector) {
           this.currentPanel = panel;
           this.renderPanel(panel);
-          this.focusFirstItem();
+          this.scheduleFocus(focusSelector);
         }
         /**
          * Render a panel's rows into the menu, without moving focus.
@@ -40582,7 +40598,9 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           for (const def of CAPTION_STYLE_FIELDS) {
             const value = effective[def.field];
             const valueLabel = value === void 0 ? "Default" : def.options.find((opt) => opt.value === value)?.label ?? String(value);
-            this.panel.appendChild(this.createMainRow(def.label, valueLabel, () => this.showPanel(def.panel)));
+            const row = this.createMainRow(def.label, valueLabel, () => this.showPanel(def.panel));
+            row.setAttribute("data-field", def.field);
+            this.panel.appendChild(row);
           }
           const resetItem = this.createMenuItem("Reset", "reset");
           resetItem.addEventListener("click", (e) => {
@@ -40636,7 +40654,8 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
           this.panel.appendChild(group);
         }
         /**
-         * Apply one caption style choice and return to the caption style screen.
+         * Apply one caption style choice and return to the caption style screen, with
+         * focus on the row of the field just changed.
          *
          * Unlike the other pickers this does not close the menu: a viewer setting up
          * captions usually changes several fields in a row.
@@ -40646,7 +40665,7 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
          */
         selectCaptionStyle(field, value) {
           this.getCaptionStyleApi()?.setCaptionStyle({ [field]: value });
-          this.showPanel("caption-style");
+          this.showPanel("caption-style", `[data-field="${field}"]`);
         }
         renderAudioPanel() {
           this.panel.innerHTML = "";
@@ -40840,12 +40859,25 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
             )
           );
         }
-        focusFirstItem() {
-          requestAnimationFrame(() => {
-            const items = this.getFocusableItems();
-            if (items.length > 0) {
-              items[0].focus();
-            }
+        /**
+         * Focus an item of the current panel on the next frame. A newer request
+         * cancels the frame a pending one left behind, so only the latest request
+         * focuses.
+         *
+         * Does nothing if by then the menu has closed or another panel is showing, so
+         * a late frame never takes focus from where the viewer has gone.
+         *
+         * @param selector - Item to focus, looked up when the frame runs because the
+         *   panel may have been rebuilt; the first item when omitted or not found
+         */
+        scheduleFocus(selector) {
+          const scheduledFor = this.currentPanel;
+          cancelAnimationFrame(this.pendingFocusFrame);
+          this.pendingFocusFrame = requestAnimationFrame(() => {
+            this.pendingFocusFrame = 0;
+            if (!this.isOpen || this.currentPanel !== scheduledFor) return;
+            const preferred = selector ? this.panel.querySelector(selector) : null;
+            (preferred ?? this.getFocusableItems()[0])?.focus();
           });
         }
         navigateItems(direction) {
@@ -40869,8 +40901,10 @@ Schedule: ${scheduleItems.map((seg) => segmentToString(seg))} pos: ${this.timeli
         isMenuOpen() {
           return this.isOpen;
         }
-        /** Remove the control element and its document listeners. */
+        /** Remove the control element, its document listeners and any pending focus frame. */
         destroy() {
+          cancelAnimationFrame(this.pendingFocusFrame);
+          this.pendingFocusFrame = 0;
           document.removeEventListener("click", this.closeHandler);
           document.removeEventListener("keydown", this.keyHandler);
           this.el.remove();
@@ -60607,7 +60641,7 @@ ${indent}src: ${tsString(config.src)},`;
   }
 
   // demo/demo.ts
-  var VERSION = true ? "1.28.3" : "dev";
+  var VERSION = true ? "1.29.0" : "dev";
   window.SCARLETT_VERSION = VERSION;
   var VIDEO_DURATION_SECONDS = 634;
   var CAPTIONS_VTT_EN = `WEBVTT

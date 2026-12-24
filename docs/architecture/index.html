@@ -46,7 +46,7 @@
       <a href="../#start">Get started</a>
       <a class="github" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player" target="_blank" rel="noopener">GitHub ↗</a>
     </nav>
-    <span class="version-badge" id="version">v1.28.3</span>
+    <span class="version-badge" id="version">v1.29.0</span>
   </header>
 
   <main id="main" class="docs wrap">
@@ -86,6 +86,8 @@ ever carried a <code>plugin-</code> prefix), the name here is the one the code u
 |  Host application                                             |
 |    createPlayer(options) -&gt; ScarlettPlayer                    |
 |    or the Vue wrapper (@scarlett-player/vue)                  |
+|    or the React component (@scarlett-player/react)            |
+|    or the custom element (@scarlett-player/element)           |
 |    or the CDN embed (@scarlett-player/embed)                  |
 +------------------------------+--------------------------------+
                                |
@@ -151,7 +153,7 @@ absent, so an older UI peer degrades rather than failing.</li>
 involved, which is what keeps two players on one page from driving each other&#39;s
 controls.</p>
 <h2 id="packages"><a class="anchor" href="#packages">Packages</a></h2>
-<p>Nineteen packages, all published at one version by a fixed Changesets group.</p>
+<p>Twenty-one packages, all published at one version by a fixed Changesets group.</p>
 <div class="table-wrap" tabindex="0"><table>
 <thead>
 <tr>
@@ -166,6 +168,14 @@ controls.</p>
 <tr>
 <td><code>packages/vue</code></td>
 <td><code>@scarlett-player/vue</code></td>
+</tr>
+<tr>
+<td><code>packages/react</code></td>
+<td><code>@scarlett-player/react</code></td>
+</tr>
+<tr>
+<td><code>packages/element</code></td>
+<td><code>@scarlett-player/element</code></td>
 </tr>
 <tr>
 <td><code>packages/embed</code></td>
@@ -236,7 +246,9 @@ controls.</p>
 <td><code>@scarlett-player/analytics</code></td>
 </tr>
 </tbody></table></div>
-<p>There is no React package and no presets package. Every directory under
+<p>The React component and hook (<code>@scarlett-player/react</code>, since 1.29.0) and the
+custom element are both built on the embed&#39;s factory
+(<code>@scarlett-player/embed/factory</code>). There is no presets package. Every directory under
 <code>packages/plugins/</code> is one of the sixteen plugin packages above; the empty
 placeholder directories that used to sit beside them were deleted on
 2026-09-02. A name under <code>packages/plugins/</code> means a package only when it has a
@@ -1009,8 +1021,8 @@ provider report what actually happened, because setting <code>playing: true</cod
 caused state to drift from the element.</p>
 <h2 id="build-and-distribution"><a class="anchor" href="#build-and-distribution">Build and distribution</a></h2>
 <ul>
-<li><code>@scarlett-player/core</code>, <code>@scarlett-player/vue</code> and <code>@scarlett-player/embed</code>
-build with Vite; every plugin builds with tsup and emits its own declarations
+<li><code>@scarlett-player/core</code>, <code>@scarlett-player/vue</code>, <code>@scarlett-player/react</code>,
+<code>@scarlett-player/element</code> and <code>@scarlett-player/embed</code> build with Vite; every plugin builds with tsup and emits its own declarations
 through <code>dts: true</code> in its <code>tsup.config.ts</code>, which also <code>define</code>s the
 package&#39;s own version for <code>src/version.ts</code>. Core&#39;s build is
 <code>rimraf dist tsconfig.tsbuildinfo &amp;&amp; tsc &amp;&amp; vite build</code>: <code>tsc</code> emits
@@ -1027,7 +1039,7 @@ no subtitles, no ID3, no DRM.</li>
 <li>The playlist plugin registers its control-bar controls through
 <code>void import(&#39;@scarlett-player/ui&#39;)</code> and logs and continues when the UI package
 is absent, which is what makes it work headless.</li>
-<li>Versioning is Changesets in fixed mode: all nineteen packages share one
+<li>Versioning is Changesets in fixed mode: all twenty-one packages share one
 version number.</li>
 </ul>
 <h2 id="testing"><a class="anchor" href="#testing">Testing</a></h2>
@@ -1092,7 +1104,7 @@ with <code>PIPELINE_ERROR_DECODE</code> a few seconds into part-driven playback.
       <a href="https://www.npmjs.com/package/@scarlett-player/core">npm ↗</a>
       <a href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/LICENSE">MIT license</a>
       <a href="../llms.txt" title="The documentation as Markdown, for AI coding agents">llms.txt</a>
-      <a id="release" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/releases/tag/v1.28.3">v1.28.3</a>
+      <a id="release" href="https://github.com/Hackney-Enterprises-Inc/scarlett-player/releases/tag/v1.29.0">v1.29.0</a>
     </div>
   </footer>
 </body>

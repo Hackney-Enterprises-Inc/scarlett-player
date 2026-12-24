@@ -17,7 +17,7 @@ Bitmovin Player is a commercial SDK with a modular build, broad format and DRM s
 | DRM | Not shipped (planned) | Widevine, PlayReady, FairPlay, PrimeTime, ClearKey |
 | Advertising | None | VAST and VMAP tags, Google IMA, Bitmovin's own ad module, server-guided ad insertion (HLS Interstitials) |
 | Viewer clipping, watermark overlay | First-party plugins | Not part of the player API we reviewed |
-| TypeScript and frameworks | Written in TypeScript; first-party Vue 3 wrapper | Ships TypeScript definitions |
+| TypeScript and frameworks | Written in TypeScript; first-party Vue 3 wrapper; a React component and hook, and a `<scarlett-player>` custom element, since 1.29.0 | Ships TypeScript definitions |
 
 ## Modularity and payload
 
@@ -43,7 +43,7 @@ Scarlett ships first-party packages for some focused workflows:
 
 Bitmovin's [UI framework](https://github.com/bitmovin/bitmovin-player-ui) is a separate, MIT-licensed project that you can customize or replace. Setting `ui: false` in the player configuration turns off the default UI so you can supply your own. [UI styling demo](https://bitmovin.com/demos/player-ui-styling)
 
-The `bitmovin-player` npm package ships TypeScript definitions. Scarlett is written in TypeScript and gives every plugin an instance-specific API, plus a first-party [Vue wrapper](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/vue/src/composables/useScarlettPlayer.ts). Both players need a DOM container. See [Architecture](https://scarlettplayer.com/architecture/index.md) for Scarlett's plugin model.
+The `bitmovin-player` npm package ships TypeScript definitions. Scarlett is written in TypeScript and gives every plugin an instance-specific API, plus a first-party [Vue wrapper](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/vue/src/composables/useScarlettPlayer.ts) and, since 1.29.0, a [React component and hook](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/react/README.md) and a [`<scarlett-player>` custom element](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/element/README.md). Both players need a DOM container. See [Architecture](https://scarlettplayer.com/architecture/index.md) for Scarlett's plugin model.
 
 ## Licensing and cost
 

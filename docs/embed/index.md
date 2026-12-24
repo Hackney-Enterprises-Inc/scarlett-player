@@ -204,6 +204,29 @@ before it calls `create()`; a failed import is not fatal.
 Laravel hosts can use the Composer package's embed page instead of building a
 player page themselves - see the Laravel integration below.
 
+### Wrappers (npm, for apps with a bundler)
+
+Apps that bundle their own JavaScript can build the same player without the CDN
+files:
+
+- **`<scarlett-player>` custom element** (`@scarlett-player/element`, since
+  1.29.0): reads the same attributes as the drop-in script, updates `src`,
+  `poster`, `muted`, `autoplay` and `volume` on the running player, and
+  dispatches the player's events on the element. Import
+  `@scarlett-player/element/define` to register the tag. npm only; see the
+  [element README](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/element/README.md).
+- **React** (`@scarlett-player/react`, since 1.29.0): the `<ScarlettPlayer>`
+  component, with a ref, and the `useScarlettPlayer()` hook take the same
+  settings as props in camelCase, update `src`, `poster`, `muted`, `autoplay`
+  and `volume` on the running player, and pass the player's events to callback
+  props such as `onTimeUpdate`. The server renders a plain `<div>`. React 18 and
+  19, npm only; see the [React README](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/react/README.md).
+- **Factory** (`@scarlett-player/embed/factory`): `createEmbed(container,
+  config)` builds one player from the same config, with no global and no
+  auto-init. The element and the React package are built on it; see the embed README's
+  [Factory](https://github.com/Hackney-Enterprises-Inc/scarlett-player/blob/main/packages/embed/README.md#factory-npm-for-bundlers-and-wrappers)
+  section.
+
 ---
 
 ## Laravel integration
@@ -430,7 +453,7 @@ pnpm --filter @scarlett-player/embed typecheck
 ## Releasing
 
 The embed package releases with everything else: it is in the fixed Changesets
-group, so it ships the same version number as the other eighteen packages.
+group, so it ships the same version number as the other twenty packages.
 Merging a changeset to `main` releases it in the same workflow run: the
 packages are versioned on `main`, published to npm through trusted publishing
 (OIDC, no token), tagged, and the CDN upload described above runs. Versions are never bumped by hand and

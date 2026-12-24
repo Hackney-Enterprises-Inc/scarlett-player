@@ -442,7 +442,7 @@ nothing about Node 24 needs working around.
 ### Releasing
 
 Merging a pull request with a changeset to `main` is the release; there is no
-release PR to approve. `release.yml` versions all nineteen packages together,
+release PR to approve. `release.yml` versions all twenty-one packages together,
 commits `chore: release packages` to `main`, runs the full gate, then publishes
 each package to npm through trusted publishing (OIDC, no token), tags
 `v<version>`, creates the GitHub release, and uploads the embed bundles to the
@@ -684,7 +684,7 @@ liveRegion.textContent = 'Video playing';
 ## Version Guidelines
 
 **Semantic Versioning** (SemVer), applied through Changesets in fixed mode: all
-nineteen packages share one version number, so a release publishes them
+twenty-one packages share one version number, so a release publishes them
 together even where a package did not change.
 
 - MAJOR: Breaking changes
