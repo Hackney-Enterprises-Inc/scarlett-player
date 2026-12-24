@@ -1,5 +1,7 @@
 # @scarlett-player/analytics
 
+## 1.29.0
+
 ## 1.28.3
 
 ### Patch Changes

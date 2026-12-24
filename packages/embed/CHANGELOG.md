@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.29.0
+
+### Minor Changes
+
+- [#153](https://github.com/Hackney-Enterprises-Inc/scarlett-player/pull/153) [`658a78a`](https://github.com/Hackney-Enterprises-Inc/scarlett-player/commit/658a78a7e335352b9a56031385f7fc9859ce4b1f) Thanks [@alexhackney](https://github.com/alexhackney)! - Add `@scarlett-player/embed/factory`, a side-effect-free `createEmbed()` for wrappers and bundlers.
+
+### Patch Changes
+
+- Updated dependencies [[`658a78a`](https://github.com/Hackney-Enterprises-Inc/scarlett-player/commit/658a78a7e335352b9a56031385f7fc9859ce4b1f)]:
+  - @scarlett-player/ui@1.29.0
+  - @scarlett-player/chapters@1.29.0
+  - @scarlett-player/clips@1.29.0
+  - @scarlett-player/playlist@1.29.0
+  - @scarlett-player/share@1.29.0
+  - @scarlett-player/core@1.29.0
+  - @scarlett-player/hls@1.29.0
+  - @scarlett-player/native@1.29.0
+  - @scarlett-player/analytics@1.29.0
+  - @scarlett-player/media-session@1.29.0
+  - @scarlett-player/audio-ui@1.29.0
+  - @scarlett-player/captions@1.29.0
+  - @scarlett-player/watermark@1.29.0
+  - @scarlett-player/gestures@1.29.0
+
 ## 1.28.3
 
 ### Patch Changes

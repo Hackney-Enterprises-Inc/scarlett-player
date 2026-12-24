@@ -1,5 +1,7 @@
 # @scarlett-player/watermark
 
+## 1.29.0
+
 ## 1.28.3
 
 ## 1.28.2

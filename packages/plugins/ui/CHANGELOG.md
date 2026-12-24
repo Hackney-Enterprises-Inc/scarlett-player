@@ -1,5 +1,11 @@
 # @scarlett-player/ui
 
+## 1.29.0
+
+### Patch Changes
+
+- [#153](https://github.com/Hackney-Enterprises-Inc/scarlett-player/pull/153) [`658a78a`](https://github.com/Hackney-Enterprises-Inc/scarlett-player/commit/658a78a7e335352b9a56031385f7fc9859ce4b1f) Thanks [@alexhackney](https://github.com/alexhackney)! - After picking a caption style option, keyboard focus returns to the row you changed.
+
 ## 1.28.3
 
 ## 1.28.2
