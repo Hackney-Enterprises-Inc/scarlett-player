@@ -12,13 +12,18 @@
  * So: for each workspace package with a `types` entry, write a throwaway
  * consumer that imports the package by name, and compile it with `tsc` in a
  * scratch directory with no shims, no workspace tsconfig, and `paths` pointing
- * each @scarlett-player/* name at the package directory - the resolution a real
- * consumer performs. Run it after a full build.
+ * each @scarlett-player/* name, and each subpath, at the declaration file its
+ * `exports` gives a bundler - the resolution a real consumer performs. Every
+ * `exports` subpath that declares types (`/video`, `/factory`, ...) gets its
+ * own consumer, compiled on its own, so one entry's ambient declarations
+ * cannot satisfy another's check. Subpaths without types are listed as
+ * skipped. Run it after a full build.
  *
  * Compiling `import * as pkg` proves the declarations compile, not that a
- * named API a consumer relies on exists with the right signature. A package
- * listed in `CONSUMER_SNIPPETS` also gets its snippet appended to the
- * consumer, so a missing export or a narrowed parameter fails here too.
+ * named API a consumer relies on exists with the right signature. An import
+ * specifier listed in `CONSUMER_SNIPPETS` (a package name or a subpath) also
+ * gets its snippet appended to that consumer, so a missing export or a
+ * narrowed parameter fails here too.
  *
  * `skipLibCheck` is deliberately OFF for the packages' own declarations: with
  * it on, TypeScript suppresses errors reported inside .d.ts files, which is
@@ -83,6 +88,115 @@ export const viaComposable: Promise<void> = useScarlettPlayer({
   container: ref<HTMLElement | null>(null),
 }).load('x.m3u8', { autoplay: false });
 `,
+  '@scarlett-player/embed/factory': `
+import type { ScarlettPlayer } from '@scarlett-player/core';
+import {
+  createEmbed,
+  parseDataAttributes,
+  PARSED_ATTRIBUTES,
+  type EmbedConfig,
+} from '@scarlett-player/embed/factory';
+declare const container: HTMLElement;
+const config: Partial<EmbedConfig> = { ...parseDataAttributes(container), src: 'x.m3u8' };
+export const created: Promise<ScarlettPlayer | null> = createEmbed(container, config, {
+  onCreate(player) {
+    const early: ScarlettPlayer = player;
+    early.on('playback:play', () => undefined);
+  },
+});
+export const attributes: readonly string[] = PARSED_ATTRIBUTES;
+// The factory sets no global, so its types must not declare one: if the
+// CDN entries' \`window.ScarlettPlayer\` leaks back in, this directive is unused
+// and the check fails with TS2578.
+// @ts-expect-error - no window.ScarlettPlayer for factory consumers
+export const leaked: unknown = window.ScarlettPlayer;
+`,
+  '@scarlett-player/element': `
+import type { ScarlettPlayer } from '@scarlett-player/core';
+import {
+  ScarlettPlayerElement,
+  TAG_NAME,
+  type ScarlettPlayerElementEventMap,
+  type ScarlettPlayerPluginsFactory,
+} from '@scarlett-player/element';
+// The tag is in HTMLElementTagNameMap, so createElement returns the class.
+const el: ScarlettPlayerElement = document.createElement(TAG_NAME);
+const byTag: ScarlettPlayerElement | null = document.querySelector('scarlett-player');
+el.src = 'x.m3u8';
+el.src = null;
+el.volume = 0.5;
+const plugins: ScarlettPlayerPluginsFactory = () => [];
+el.plugins = plugins;
+export const core: ScarlettPlayer | null = byTag?.player ?? el.player;
+export const played: Promise<void> = el.play();
+export const loaded: Promise<void> = el.load('y.m3u8', { autoplay: false });
+export const destroyed: Promise<void> = el.destroy();
+el.addEventListener('ready', (event) => {
+  const player: ScarlettPlayer = (event as ScarlettPlayerElementEventMap['ready']).detail;
+  player.pause();
+});
+el.addEventListener('timeupdate', (event) => {
+  const time: number = (event as ScarlettPlayerElementEventMap['timeupdate']).detail.currentTime;
+  void time;
+});
+// The DOM map types 'error' as ErrorEvent, so a listener takes Event and casts.
+el.addEventListener('error', (event: Event) => {
+  const detail = (event as ScarlettPlayerElementEventMap['error']).detail;
+  void detail;
+});
+`,
+  '@scarlett-player/react': `
+import { createElement, useRef, type ReactElement } from 'react';
+import type { QualityLevel, ScarlettPlayer as CorePlayer } from '@scarlett-player/core';
+import {
+  ScarlettPlayer,
+  useScarlettPlayer,
+  type ScarlettPlayerEventHandlers,
+  type ScarlettPlayerPluginsFactory,
+  type ScarlettPlayerProps,
+  type ScarlettPlayerRef,
+  type UseScarlettPlayerResult,
+} from '@scarlett-player/react';
+const onTimeUpdate: NonNullable<ScarlettPlayerEventHandlers['onTimeUpdate']> = ({ currentTime }) => {
+  const time: number = currentTime;
+  void time;
+};
+const plugins: ScarlettPlayerPluginsFactory = () => [];
+// The component, through its ref (createElement: this consumer is .ts, not .tsx).
+export function Host(): ReactElement {
+  const playerRef = useRef<ScarlettPlayerRef>(null);
+  const props: ScarlettPlayerProps = {
+    src: 'x.m3u8',
+    muted: true,
+    volume: 0.5,
+    plugins,
+    className: 'stage',
+    style: { height: 480 },
+    onTimeUpdate,
+    onReady: (player: CorePlayer) => player.pause(),
+    onError: (error) => void error,
+  };
+  const handle: ScarlettPlayerRef | null = playerRef.current;
+  const loaded: Promise<void> | undefined = handle?.load('y.m3u8', { autoplay: false });
+  const destroyed: Promise<void> | undefined = handle?.destroy();
+  const core: CorePlayer | null = handle?.player ?? null;
+  const rate: number | undefined = handle?.playbackRate;
+  void [loaded, destroyed, core, rate];
+  return createElement(ScarlettPlayer, { ...props, ref: playerRef });
+}
+// The hook: state values and methods, and a ref for the container.
+export function HookHost(): ReactElement {
+  const result: UseScarlettPlayerResult = useScarlettPlayer({
+    src: 'x.m3u8',
+    onLoadedMetadata: ({ duration }) => void duration,
+  });
+  const levels: QualityLevel[] = result.getQualities();
+  const position: number = result.currentTime;
+  const played: Promise<void> = result.play();
+  void [levels, position, played];
+  return createElement('div', { ref: result.containerRef });
+}
+`,
 };
 
 const workspacePackages = packageDirs()
@@ -133,51 +247,135 @@ function dependencyClosure(name) {
   return { workspace, external };
 }
 
-const missing = packages.filter(({ dir, manifest }) => !existsSync(join(dir, manifest.types)));
+/**
+ * The declaration file a bundler-mode consumer gets for one `exports` target.
+ *
+ * Follows TypeScript's rule: the first condition it recognises wins, and a
+ * nested object is followed the same way. Both shapes in this repo resolve:
+ * `{ types, import, require }` and `{ import: { types, default }, require }`.
+ * A condition that settles on a JavaScript file declares no types.
+ *
+ * @param target - An `exports` value
+ * @returns The types path, or null when the target declares none
+ */
+function declaredTypes(target) {
+  if (typeof target !== 'object' || target === null) return null;
+
+  for (const [condition, value] of Object.entries(target)) {
+    if (!['types', 'import', 'default'].includes(condition)) continue;
+    if (typeof value === 'string') return condition === 'types' ? value : null;
+    return declaredTypes(value);
+  }
+
+  return null;
+}
+
+/**
+ * Every `exports` subpath of a package, split by whether it declares types.
+ *
+ * @param manifest - The package's manifest
+ * @returns Subpaths (`./video`, not `.`) with their types file, and those without
+ */
+function subpathsOf(manifest) {
+  const typed = [];
+  const untyped = [];
+  const exportsField = manifest.exports;
+  if (typeof exportsField !== 'object' || exportsField === null) return { typed, untyped };
+
+  for (const [subpath, target] of Object.entries(exportsField)) {
+    if (subpath === '.' || !subpath.startsWith('./')) continue;
+
+    const types = declaredTypes(target);
+    if (types) typed.push({ subpath, types });
+    else untyped.push(subpath);
+  }
+
+  return { typed, untyped };
+}
+
+/**
+ * One consumer per main entry and per typed subpath, each compiled on its own
+ * so one entry's ambient declarations (embed's `window.ScarlettPlayer`) cannot
+ * satisfy another's check.
+ */
+const targets = packages.flatMap(({ dir, manifest }) => [
+  { pkg: manifest.name, specifier: manifest.name, types: join(dir, manifest.types) },
+  ...subpathsOf(manifest).typed.map(({ subpath, types }) => ({
+    pkg: manifest.name,
+    specifier: `${manifest.name}/${subpath.slice(2)}`,
+    types: join(dir, types),
+  })),
+]);
+
+const missing = targets.filter(({ types }) => !existsSync(types));
 if (missing.length > 0) {
   console.error('Declarations are missing - run `pnpm build` first:');
-  for (const { manifest } of missing) console.error(`  ${manifest.name} -> ${manifest.types}`);
+  for (const { specifier, types } of missing) console.error(`  ${specifier} -> ${types}`);
   process.exit(1);
+}
+
+for (const { manifest } of packages) {
+  const { untyped } = subpathsOf(manifest);
+  if (untyped.length > 0) {
+    console.log(`skip ${manifest.name}: ${untyped.join(', ')} (no types declared)`);
+  }
 }
 
 const scratch = mkdtempSync(join(tmpdir(), 'sp-types-'));
 let failed = false;
 
 try {
-  for (const { manifest } of packages) {
-    const file = `consumer-${manifest.name.replace(/[^a-z0-9]+/gi, '-')}.ts`;
+  for (const { pkg, specifier } of targets) {
+    const file = `consumer-${specifier.replace(/[^a-z0-9]+/gi, '-')}.ts`;
 
     // Scoped to this consumer: the package under test plus its declared
     // dependency closure, so an undeclared sibling stays unresolvable and the
     // import fails here rather than in someone's build.
-    const { workspace, external } = dependencyClosure(manifest.name);
+    const { workspace, external } = dependencyClosure(pkg);
+    // Each name and subpath goes where the package's `exports` sends a bundler,
+    // never `name/*` -> `dir/*`: that would resolve `embed/factory` to
+    // `packages/embed/factory` (nothing) and accept a deep path the package
+    // does not export.
     const paths = Object.fromEntries(
       [...workspace].flatMap((name) => {
         const dep = byName.get(name);
         if (!dep) return [];
 
+        const main = declaredTypes(dep.manifest.exports?.['.']) ?? dep.manifest.types;
+
         return [
-          [name, [dep.dir]],
-          [`${name}/*`, [join(dep.dir, '*')]],
+          [name, [main ? join(dep.dir, main) : dep.dir]],
+          ...subpathsOf(dep.manifest).typed.map(({ subpath, types }) => [
+            `${name}/${subpath.slice(2)}`,
+            [join(dep.dir, types)],
+          ]),
         ];
       })
     );
 
     // Peer dependencies a consumer would have installed themselves. pnpm
-    // installs `vue` under the declaring package, not at the root, so a
-    // consumer snippet importing it needs the package's copy.
-    if (external.has('vue')) {
-      paths.vue = [...workspace]
+    // installs `vue` and `react` (with `@types/react`) under the declaring
+    // package, not at the root, so a consumer snippet importing them needs the
+    // package's copy, then the root's.
+    const peerCopies = (installed) =>
+      [...workspace]
         .map((name) => byName.get(name))
-        .filter((dep) => dep && existsSync(join(dep.dir, 'node_modules', 'vue')))
-        .map((dep) => join(dep.dir, 'node_modules', 'vue'))
-        .concat(join(ROOT, 'node_modules', 'vue'));
+        .filter((dep) => dep && existsSync(join(dep.dir, 'node_modules', installed)))
+        .map((dep) => join(dep.dir, 'node_modules', installed))
+        .concat(join(ROOT, 'node_modules', installed));
+
+    if (external.has('vue')) paths.vue = peerCopies('vue');
+
+    // `react` ships no types; a consumer's compiler finds `@types/react`.
+    if (external.has('react')) {
+      paths.react = peerCopies(join('@types', 'react'));
+      paths['react/*'] = paths.react.map((dir) => join(dir, '*'));
     }
 
     writeFileSync(
       join(scratch, file),
-      `import * as pkg from '${manifest.name}';\nexport const used: unknown = pkg;\n` +
-        (CONSUMER_SNIPPETS[manifest.name] ?? '')
+      `import * as pkg from '${specifier}';\nexport const used: unknown = pkg;\n` +
+        (CONSUMER_SNIPPETS[specifier] ?? '')
     );
 
     const config = {
@@ -214,10 +412,10 @@ try {
 
     if (errors.length > 0) {
       failed = true;
-      console.error(`FAIL ${manifest.name}`);
+      console.error(`FAIL ${specifier}`);
       for (const line of errors) console.error(`  ${line.trim()}`);
     } else {
-      console.log(`ok   ${manifest.name}`);
+      console.log(`ok   ${specifier}`);
     }
   }
 } finally {
@@ -229,4 +427,7 @@ if (failed) {
   process.exit(1);
 }
 
-console.log(`\n${packages.length} package(s) expose types a consumer can import.`);
+const subpathCount = targets.length - packages.length;
+console.log(
+  `\n${packages.length} package(s) and ${subpathCount} subpath(s) expose types a consumer can import.`
+);

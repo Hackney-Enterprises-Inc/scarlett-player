@@ -6,10 +6,11 @@ Standalone, CDN-ready embed package for Scarlett Player. Drop in a single `<scri
 
 ## Features
 
-- **Zero Dependencies** - Self-contained bundle with everything included
+- **Zero Dependencies on the CDN** - Each CDN file is a self-contained bundle with everything included
 - **Auto-initialization** - Finds and initializes players automatically
 - **Data Attributes** - Configure players via HTML attributes
-- **Global API** - Programmatic control via `window.ScarlettPlayer`
+- **Global API** - Programmatic control via `window.ScarlettPlayer` (CDN builds)
+- **Importable factory** - `createEmbed()` from `@scarlett-player/embed/factory` for apps and wrappers that bundle the player: no global, no auto-init, see [Factory](#factory-npm-for-bundlers-and-wrappers)
 - **Multi-tenant Ready** - Brand customization via data attributes
 - **Unified API** - Single API for video, audio, and compact audio players
 - **iframe Support** - Helper page for URL-based iframe embeds
@@ -51,6 +52,8 @@ npm install @scarlett-player/embed
 # or
 pnpm add @scarlett-player/embed
 ```
+
+Installing from npm also installs `@scarlett-player/core`, the plugin packages the embed uses (hls, native, ui, audio-ui, analytics, playlist, media-session, watermark, captions, gestures, share, chapters, clips) and `hls.js`, so your bundler resolves one copy of each. The CDN files are unaffected. In an app with a bundler, import the [factory](#factory-npm-for-bundlers-and-wrappers) rather than the CDN entries.
 
 ## Supported sources
 
@@ -384,6 +387,38 @@ When `create()` returns a player, it is a core `ScarlettPlayer`, with the full [
 
 To drive clips from script (`player.getPlugin('clips').open()`), call `player.play()` first: the clips plugin refuses to open until the media duration is known, and the HLS provider fetches nothing before the first play.
 
+#### Factory (npm, for bundlers and wrappers)
+
+`@scarlett-player/embed/factory` is the embed as an importable function, for apps that bundle the player and for wrappers such as the `<scarlett-player>` element and the React component. It takes the same config as the CDN builds and builds the same player.
+
+```typescript
+import { createEmbed, parseDataAttributes } from '@scarlett-player/embed/factory';
+
+const container = document.getElementById('my-player')!;
+
+const player = await createEmbed(
+  container,
+  { src: 'https://example.com/stream.m3u8', brandColor: '#e50914', muted: true },
+  {
+    // Runs once the player is constructed, before init() and the first load,
+    // so a listener added here hears player:ready and the first load's events.
+    onCreate(player) {
+      player.on('playback:play', () => console.log('playing'));
+    },
+  }
+);
+
+// Or read the config from an element's data attributes, as the CDN builds do:
+const fromMarkup = await createEmbed(container, parseDataAttributes(container));
+```
+
+- **`createEmbed(container, config, hooks?)`** returns `Promise<ScarlettPlayer | null>`. `container` is an element (not a selector); the player renders into it and the container styles are applied to it. `config` is a `Partial<EmbedConfig>`: the shape `parseDataAttributes()` returns, or the same written by hand. It resolves `null`, with no player left behind, when the config has no `src` and no playlist (one `console.error`), or when the player is destroyed before `init()` settles (no error logged). It rejects when `type` is not `video`, `audio` or `audio-mini`, or when `onCreate` or `init()` throws; the half-built player is destroyed first.
+- **`hooks.onCreate(player)`** runs after construction and before `init()`. Add event listeners here, or keep the player so you can `destroy()` it if your component goes away while the first load is still pending; destroying it there makes `createEmbed` resolve `null`.
+- **`parseDataAttributes(element)`** returns the config the embed reads from an element's `data-*` attributes (see [Available Data Attributes](#available-data-attributes)). **`PARSED_ATTRIBUTES`** lists every attribute name it reads, aliases included, for wrappers that mirror the embed's attributes (for example a custom element's `observedAttributes`).
+- **No global, no auto-init, no `use()`.** Importing the factory only defines functions: it sets no `window.ScarlettPlayer`, scans no DOM and is safe to import in Node (server rendering). There is no `initAll()`; call `createEmbed()` for each player.
+- **Chapters and clips are built in.** The factory carries every plugin the Full build has, with the same defaults, plus chapters and clips, which turn on only when configured on a video player (`chapters`, or `clips` with `csrf: 'meta'`, as with `data-clips-csrf="meta"`). There are no addon files to load and no deprecation notices.
+- **ESM only, npm only.** The factory is published as ES modules in the npm package (`dist/factory/`), with `@scarlett-player/*` and `hls.js` left as imports for your bundler. It is not on the CDN and has no UMD or CommonJS build; CDN pages use the builds above.
+
 ### 3. iframe Embed
 
 For secure, sandboxed embeds:
@@ -695,6 +730,22 @@ const options: EmbedPlayerOptions = {
   brandColor: '#e50914',
 };
 ```
+
+The factory exports its config and hook types:
+
+```typescript
+import type { EmbedConfig, EmbedPlayerHooks } from '@scarlett-player/embed/factory';
+import type { ScarlettPlayer } from '@scarlett-player/core';
+
+const config: Partial<EmbedConfig> = { src: 'https://example.com/stream.m3u8', type: 'video' };
+const hooks: EmbedPlayerHooks = {
+  onCreate(player: ScarlettPlayer) {
+    player.on('player:ready', () => {});
+  },
+};
+```
+
+The `window.ScarlettPlayer` type is declared by the CDN entries only (`@scarlett-player/embed`, `/video` and `/audio`). Importing types from `@scarlett-player/embed/factory` does not declare it, because the factory sets no global.
 
 ## Browser Support
 

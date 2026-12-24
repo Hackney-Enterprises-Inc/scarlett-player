@@ -406,9 +406,3 @@ export interface ScarlettPlayerGlobal {
    */
   addonRuntime: AddonRuntime;
 }
-
-declare global {
-  interface Window {
-    ScarlettPlayer: ScarlettPlayerGlobal;
-  }
-}

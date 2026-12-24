@@ -49,15 +49,27 @@
     "./addons/share": {
       "import": "./dist/embed.addon.share.js",
       "require": "./dist/embed.addon.share.umd.cjs"
+    },
+    "./factory": {
+      "types": "./dist/factory.d.ts",
+      "import": "./dist/factory/factory.js"
     }
   },
+  "sideEffects": [
+    "./dist/embed.js",
+    "./dist/embed.video.js",
+    "./dist/embed.audio.js",
+    "./dist/embed.audio.index-audio.js",
+    "./dist/embed.addon.*.js",
+    "*.cjs"
+  ],
   "files": [
     "dist",
     "iframe.html"
   ],
   "scripts": {
     "dev": "vite",
-    "build": "rimraf dist tsconfig.tsbuildinfo && tsc && vite build && BUILD_VIDEO=true vite build && BUILD_AUDIO=true vite build && BUILD_ADDON=chapters vite build && BUILD_ADDON=clips vite build && BUILD_ADDON=analytics vite build && BUILD_ADDON=playlist vite build && BUILD_ADDON=media-session vite build && BUILD_ADDON=watermark vite build && BUILD_ADDON=share vite build",
+    "build": "rimraf dist tsconfig.tsbuildinfo && tsc && vite build && BUILD_VIDEO=true vite build && BUILD_AUDIO=true vite build && BUILD_ADDON=chapters vite build && BUILD_ADDON=clips vite build && BUILD_ADDON=analytics vite build && BUILD_ADDON=playlist vite build && BUILD_ADDON=media-session vite build && BUILD_ADDON=watermark vite build && BUILD_ADDON=share vite build && BUILD_FACTORY=true vite build",
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -87,23 +99,23 @@
   },
   "homepage": "https://scarlettplayer.com",
   "dependencies": {
-    "@scarlett-player/core": "workspace:*"
+    "@scarlett-player/core": "workspace:^",
+    "@scarlett-player/hls": "workspace:^",
+    "@scarlett-player/native": "workspace:^",
+    "@scarlett-player/ui": "workspace:^",
+    "@scarlett-player/audio-ui": "workspace:^",
+    "@scarlett-player/analytics": "workspace:^",
+    "@scarlett-player/playlist": "workspace:^",
+    "@scarlett-player/media-session": "workspace:^",
+    "@scarlett-player/watermark": "workspace:^",
+    "@scarlett-player/captions": "workspace:^",
+    "@scarlett-player/gestures": "workspace:^",
+    "@scarlett-player/share": "workspace:^",
+    "@scarlett-player/chapters": "workspace:^",
+    "@scarlett-player/clips": "workspace:^",
+    "hls.js": "^1.6.0"
   },
   "devDependencies": {
-    "@scarlett-player/hls": "workspace:*",
-    "@scarlett-player/native": "workspace:*",
-    "@scarlett-player/ui": "workspace:*",
-    "@scarlett-player/audio-ui": "workspace:*",
-    "@scarlett-player/analytics": "workspace:*",
-    "@scarlett-player/playlist": "workspace:*",
-    "@scarlett-player/media-session": "workspace:*",
-    "@scarlett-player/watermark": "workspace:*",
-    "@scarlett-player/captions": "workspace:*",
-    "@scarlett-player/gestures": "workspace:*",
-    "@scarlett-player/share": "workspace:*",
-    "@scarlett-player/chapters": "workspace:*",
-    "@scarlett-player/clips": "workspace:*",
-    "hls.js": "^1.6.0",
     "@types/node": "^20.0.0",
     "@vitest/ui": "^3.2.7",
     "jsdom": "^23.0.0",

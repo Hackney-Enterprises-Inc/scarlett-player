@@ -182,6 +182,11 @@ export class SettingsMenu implements Control {
   private panel: HTMLDivElement;
   private isOpen = false;
   private currentPanel: Panel = 'main';
+  /**
+   * Frame handle of the focus {@link SettingsMenu.scheduleFocus} left pending,
+   * or 0 when none is. A newer request cancels the pending frame first.
+   */
+  private pendingFocusFrame = 0;
   private closeHandler: (e: MouseEvent) => void;
   private keyHandler: (e: KeyboardEvent) => void;
   private lastQualitiesJson = '';
@@ -498,13 +503,14 @@ export class SettingsMenu implements Control {
     this.isOpen ? this.close() : this.open();
   }
 
+  /** Open the menu on the main panel and schedule focus into it. */
   private open(): void {
     this.isOpen = true;
     this.currentPanel = 'main';
     this.renderMainPanel();
     this.panel.classList.add('sp-settings-panel--open');
     this.btn.setAttribute('aria-expanded', 'true');
-    this.focusFirstItem();
+    this.scheduleFocus();
   }
 
   /**
@@ -512,13 +518,18 @@ export class SettingsMenu implements Control {
    *
    * Choosing an item tears down the row that had focus, which drops focus to
    * `<body>` and strands keyboard viewers outside the player entirely. Hand it
-   * back to the button that opened the menu instead.
+   * back to the button that opened the menu instead. A focus frame left
+   * pending is canceled, so it cannot fire after the menu closed.
    *
    * @param restoreFocus - Return focus to the gear button. The outside-click
    *   handler passes false, so a click elsewhere is not pulled back into the bar.
    */
   close(restoreFocus = true): void {
     const wasOpen = this.isOpen;
+
+    // A focus frame left pending must not fire after the menu closed.
+    cancelAnimationFrame(this.pendingFocusFrame);
+    this.pendingFocusFrame = 0;
 
     this.isOpen = false;
     this.currentPanel = 'main';
@@ -530,10 +541,17 @@ export class SettingsMenu implements Control {
     }
   }
 
-  private showPanel(panel: Panel): void {
+  /**
+   * Switch to a panel, render it and schedule focus into it.
+   *
+   * @param panel - Panel to show
+   * @param focusSelector - Item to focus instead of the first, see
+   *   {@link SettingsMenu.scheduleFocus}
+   */
+  private showPanel(panel: Panel, focusSelector?: string): void {
     this.currentPanel = panel;
     this.renderPanel(panel);
-    this.focusFirstItem();
+    this.scheduleFocus(focusSelector);
   }
 
   /**
@@ -803,7 +821,9 @@ export class SettingsMenu implements Control {
         value === undefined
           ? 'Default'
           : (def.options.find((opt) => opt.value === value)?.label ?? String(value));
-      this.panel.appendChild(this.createMainRow(def.label, valueLabel, () => this.showPanel(def.panel)));
+      const row = this.createMainRow(def.label, valueLabel, () => this.showPanel(def.panel));
+      row.setAttribute('data-field', def.field);
+      this.panel.appendChild(row);
     }
 
     // An action, not a choice: a plain menu item with no checked state.
@@ -869,7 +889,8 @@ export class SettingsMenu implements Control {
   }
 
   /**
-   * Apply one caption style choice and return to the caption style screen.
+   * Apply one caption style choice and return to the caption style screen, with
+   * focus on the row of the field just changed.
    *
    * Unlike the other pickers this does not close the menu: a viewer setting up
    * captions usually changes several fields in a row.
@@ -879,7 +900,7 @@ export class SettingsMenu implements Control {
    */
   private selectCaptionStyle(field: CaptionStyleField, value: CaptionStyleValue | null): void {
     this.getCaptionStyleApi()?.setCaptionStyle({ [field]: value });
-    this.showPanel('caption-style');
+    this.showPanel('caption-style', `[data-field="${field}"]`);
   }
 
   private renderAudioPanel(): void {
@@ -1119,13 +1140,27 @@ export class SettingsMenu implements Control {
     );
   }
 
-  private focusFirstItem(): void {
+  /**
+   * Focus an item of the current panel on the next frame. A newer request
+   * cancels the frame a pending one left behind, so only the latest request
+   * focuses.
+   *
+   * Does nothing if by then the menu has closed or another panel is showing, so
+   * a late frame never takes focus from where the viewer has gone.
+   *
+   * @param selector - Item to focus, looked up when the frame runs because the
+   *   panel may have been rebuilt; the first item when omitted or not found
+   */
+  private scheduleFocus(selector?: string): void {
+    const scheduledFor = this.currentPanel;
+    // A newer request replaces the pending one before it can fire.
+    cancelAnimationFrame(this.pendingFocusFrame);
     // Defer to next frame so the DOM is ready
-    requestAnimationFrame(() => {
-      const items = this.getFocusableItems();
-      if (items.length > 0) {
-        items[0].focus();
-      }
+    this.pendingFocusFrame = requestAnimationFrame(() => {
+      this.pendingFocusFrame = 0;
+      if (!this.isOpen || this.currentPanel !== scheduledFor) return;
+      const preferred = selector ? this.panel.querySelector<HTMLElement>(selector) : null;
+      (preferred ?? this.getFocusableItems()[0])?.focus();
     });
   }
 
@@ -1156,8 +1191,10 @@ export class SettingsMenu implements Control {
     return this.isOpen;
   }
 
-  /** Remove the control element and its document listeners. */
+  /** Remove the control element, its document listeners and any pending focus frame. */
   destroy(): void {
+    cancelAnimationFrame(this.pendingFocusFrame);
+    this.pendingFocusFrame = 0;
     document.removeEventListener('click', this.closeHandler);
     document.removeEventListener('keydown', this.keyHandler);
     this.el.remove();

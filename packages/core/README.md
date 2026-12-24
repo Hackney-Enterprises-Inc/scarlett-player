@@ -256,8 +256,10 @@ The core package provides the foundation. Add plugins for functionality:
 - `@scarlett-player/watermark` - Anti-piracy overlay
 - `@scarlett-player/share` - Share sheet and embed codes
 
-Framework and drop-in wrappers: `@scarlett-player/vue` and
-`@scarlett-player/embed`.
+Framework and drop-in wrappers: `@scarlett-player/vue`,
+`@scarlett-player/react` (the `<ScarlettPlayer>` component and
+`useScarlettPlayer()` hook), `@scarlett-player/element` (the
+`<scarlett-player>` custom element) and `@scarlett-player/embed`.
 
 ## License
 

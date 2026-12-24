@@ -193,7 +193,7 @@ Once there is a style to apply, the plugin adds one `<style data-sp-caption-styl
 
 The `<n>` is unique to each player, and stays unique when two separately bundled copies of the plugin share one page (the embed full and video builds, say), so one player's rule never reaches another player's cues. The copies share a counter on the global object; if the page has frozen its globals or the engine has no `globalThis`, the plugin still starts and each copy counts on its own, so uniqueness across copies is then best effort.
 
-A page with a Content Security Policy that blocks inline styles (`style-src` without `'unsafe-inline'`) blocks this stylesheet too; the caption style is then not applied, and nothing else is affected.
+A page with a Content Security Policy that blocks inline styles (`style-src` without `'unsafe-inline'`) blocks this stylesheet too: the caption style is then not applied, and the UI plugin's stylesheet, injected the same way, is blocked as well, leaving the player's controls unstyled. Playback is not affected.
 
 ## License
 

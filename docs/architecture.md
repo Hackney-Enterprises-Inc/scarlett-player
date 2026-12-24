@@ -13,6 +13,8 @@ ever carried a `plugin-` prefix), the name here is the one the code uses.
 |  Host application                                             |
 |    createPlayer(options) -> ScarlettPlayer                    |
 |    or the Vue wrapper (@scarlett-player/vue)                  |
+|    or the React component (@scarlett-player/react)            |
+|    or the custom element (@scarlett-player/element)           |
 |    or the CDN embed (@scarlett-player/embed)                  |
 +------------------------------+--------------------------------+
                                |
@@ -83,12 +85,14 @@ controls.
 
 ## Packages
 
-Nineteen packages, all published at one version by a fixed Changesets group.
+Twenty-one packages, all published at one version by a fixed Changesets group.
 
 | Path | Package |
 |---|---|
 | `packages/core` | `@scarlett-player/core` |
 | `packages/vue` | `@scarlett-player/vue` |
+| `packages/react` | `@scarlett-player/react` |
+| `packages/element` | `@scarlett-player/element` |
 | `packages/embed` | `@scarlett-player/embed` |
 | `packages/plugins/hls` | `@scarlett-player/hls` |
 | `packages/plugins/native` | `@scarlett-player/native` |
@@ -107,7 +111,9 @@ Nineteen packages, all published at one version by a fixed Changesets group.
 | `packages/plugins/chromecast` | `@scarlett-player/chromecast` |
 | `packages/plugins/analytics` | `@scarlett-player/analytics` |
 
-There is no React package and no presets package. Every directory under
+The React component and hook (`@scarlett-player/react`, since 1.29.0) and the
+custom element are both built on the embed's factory
+(`@scarlett-player/embed/factory`). There is no presets package. Every directory under
 `packages/plugins/` is one of the sixteen plugin packages above; the empty
 placeholder directories that used to sit beside them were deleted on
 2026-09-02. A name under `packages/plugins/` means a package only when it has a
@@ -914,8 +920,8 @@ caused state to drift from the element.
 
 ## Build and distribution
 
-- `@scarlett-player/core`, `@scarlett-player/vue` and `@scarlett-player/embed`
-  build with Vite; every plugin builds with tsup and emits its own declarations
+- `@scarlett-player/core`, `@scarlett-player/vue`, `@scarlett-player/react`,
+  `@scarlett-player/element` and `@scarlett-player/embed` build with Vite; every plugin builds with tsup and emits its own declarations
   through `dts: true` in its `tsup.config.ts`, which also `define`s the
   package's own version for `src/version.ts`. Core's build is
   `rimraf dist tsconfig.tsbuildinfo && tsc && vite build`: `tsc` emits
@@ -932,7 +938,7 @@ caused state to drift from the element.
 - The playlist plugin registers its control-bar controls through
   `void import('@scarlett-player/ui')` and logs and continues when the UI package
   is absent, which is what makes it work headless.
-- Versioning is Changesets in fixed mode: all nineteen packages share one
+- Versioning is Changesets in fixed mode: all twenty-one packages share one
   version number.
 
 ## Testing
