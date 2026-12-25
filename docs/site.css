@@ -394,6 +394,7 @@ pre{font:13px/1.8 ui-monospace,SFMono-Regular,Consolas,monospace;color:#bdc5d7;w
 .docs-lead{font-size:18px;color:#aaaeb9;max-width:66ch;margin:-12px 0 42px}
 .docs-lead a,.prose a{color:#ff7a80;text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:3px}
 .docs-lead a:hover,.prose a:hover{color:white}
+.prose a{overflow-wrap:anywhere}
 .docs-layout{display:grid;grid-template-columns:230px minmax(0,1fr);gap:56px;align-items:start}
 .docs-toc{position:sticky;top:24px;max-height:calc(100vh - 48px);overflow-y:auto;font-size:14px;border-left:1px solid var(--border);padding-left:18px}
 .docs-toc h2{font:700 11px/1.4 var(--font-body);letter-spacing:1.7px;text-transform:uppercase;color:#8b92a0;margin:0 0 12px}
